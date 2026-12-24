@@ -14,7 +14,7 @@ use fs::MTime;
 use futures::{channel::oneshot, future::try_join_all};
 use git::status::GitSummary;
 use gpui::{
-    AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, EventEmitter, Font,
+    AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, EventEmitter, Font, Global,
     IntoElement, ParentElement, Pixels, SharedString, Styled, Task, WeakEntity, Window, point,
 };
 use language::{
@@ -632,6 +632,33 @@ fn deserialize_anchor(anchor: proto::EditorAnchor, buffer: &MultiBufferSnapshot)
     }
 }
 
+pub struct TabDecoration {
+    pub suffix: SharedString,
+    pub color: Color,
+}
+
+type TabDecorationProvider = fn(&Entity<Project>, &ProjectPath, &App) -> Option<TabDecoration>;
+
+struct GlobalTabDecorationProvider(TabDecorationProvider);
+
+impl Global for GlobalTabDecorationProvider {}
+
+pub fn set_tab_decoration_provider(provider: TabDecorationProvider, cx: &mut App) {
+    cx.set_global(GlobalTabDecorationProvider(provider));
+}
+
+impl Editor {
+    fn tab_decoration(&self, cx: &App) -> Option<TabDecoration> {
+        if !ItemSettings::get_global(cx).git_status {
+            return None;
+        }
+        let provider = cx.try_global::<GlobalTabDecorationProvider>()?.0;
+        let buffer = self.buffer.read(cx).as_singleton()?;
+        let project_path = buffer.read(cx).project_path(cx)?;
+        provider(self.project()?, &project_path, cx)
+    }
+}
+
 impl Item for Editor {
     type Event = EditorEvent;
 
@@ -769,7 +796,10 @@ impl Item for Editor {
     }
 
     fn tab_content(&self, params: TabContentParams, _: &Window, cx: &App) -> AnyElement {
-        let label_color = if ItemSettings::get_global(cx).git_status {
+        let decoration = self.tab_decoration(cx);
+        let label_color = if let Some(decoration) = &decoration {
+            decoration.color
+        } else if ItemSettings::get_global(cx).git_status {
             self.buffer()
                 .read(cx)
                 .as_singleton()
@@ -849,6 +879,15 @@ impl Item for Editor {
                             this.truncate_start().flex_shrink()
                         })
                         .color(Color::Muted),
+                )
+            })
+            .when_some(decoration, |this, decoration| {
+                this.child(
+                    Label::new(decoration.suffix)
+                        .single_line()
+                        .size(LabelSize::Small)
+                        .color(decoration.color)
+                        .alpha(0.75),
                 )
             })
             .into_any_element()

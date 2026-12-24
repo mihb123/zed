@@ -1155,6 +1155,7 @@
     // Choices: expanded, collapsed
     // Default: expanded
     "commit_editor": "expanded",
+    "layout": "classic",
   },
   "agent": {
     // Whether the inline assistant should use streaming tools, when available

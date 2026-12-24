@@ -3078,8 +3078,8 @@ impl Pane {
                         }
                         None => this,
                     })
-                    .when(capability == Capability::Read && has_file_icon, |this| {
-                        this.child(read_only_toggle(true))
+                    .when(!capability.editable() && has_file_icon, |this| {
+                        this.child(read_only_toggle(capability == Capability::Read))
                     }),
             );
 

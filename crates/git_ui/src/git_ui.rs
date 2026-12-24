@@ -31,7 +31,7 @@ use zed_actions;
 
 use crate::{
     commit_view::CommitView,
-    git_panel::{GitPanel, GitStatusEntry, RemoteOperationKind},
+    git_panel::{DiffTarget, GitPanel, GitStatusEntry, RemoteOperationKind},
     solo_diff_view::SoloDiffView,
     text_diff_view::TextDiffView,
 };
@@ -65,6 +65,7 @@ pub use conflict_view::MergeConflictIndicator;
 
 pub fn init(cx: &mut App) {
     editor::set_blame_renderer(blame_ui::GitBlameRenderer, cx);
+    editor::items::set_tab_decoration_provider(git_panel::tab_decoration, cx);
     commit_view::init(cx);
     git_graph::init(cx);
 
@@ -380,7 +381,8 @@ fn open_file_diff(
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        SoloDiffView::open_or_focus(entry, repository, workspace.clone(), window, cx)
+        let target = DiffTarget::for_file(&entry, cx);
+        SoloDiffView::open_or_focus(entry, target, repository, workspace.clone(), window, cx)
             .detach_and_notify_err(workspace, window, cx);
     });
 }
