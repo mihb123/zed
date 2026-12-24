@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+host="${ZED_BUILD_HOST:-vps}"
+remote_root="${ZED_BUILD_ROOT:-zed-build}"
+jobs="${JOBS:-40}"
+memory="${MEMORY:-80g}"
+image="localhost/zed-build:26.04"
+prefix="${PREFIX:-$HOME/.local/zed-custom}"
+versions="$prefix/versions"
+kept_versions=3
+desktop_file="${XDG_DATA_HOME:-$HOME/.local/share}/applications/dev.zed.Zed.desktop"
+commands=("$HOME/.local/bin/zeditor" "$HOME/.local/bin/zed-custom")
+repository="$(cd "$(dirname "$0")/../.." && pwd)"
+ssh_options=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30)
+
+usage() {
+  cat <<EOF
+Usage:
+  script/vps/run install [version]    sync, build on $host, copy back, install and make it the active Zed
+                                      version defaults to the next patch version (1.0.0, 1.0.1, ...)
+  script/vps/run list                 list installed builds
+  script/vps/run use <version>        switch back to an installed build
+  script/vps/run uninstall            hand the launcher, file types and zeditor back to the system Zed
+  script/vps/run cargo <args...>      sync, run any cargo command on $host
+EOF
+  exit 1
+}
+
+sync_sources() {
+  ssh "${ssh_options[@]}" "$host" "mkdir -p '$remote_root'/src '$remote_root'/target '$remote_root'/cache"
+  rsync -az --delete --exclude=/target --exclude=/.git --exclude=/.codegraph \
+    -e "ssh ${ssh_options[*]}" "$repository/" "$host:$remote_root/src/"
+  ssh "${ssh_options[@]}" "$host" "test -d '$remote_root/src/.git' || git init -q '$remote_root/src'"
+}
+
+ensure_image() {
+  ssh "${ssh_options[@]}" "$host" "podman image exists '$image' \
+    || podman build -t '$image' -f '$remote_root/src/script/vps/Containerfile' '$remote_root/src/script/vps'"
+}
+
+run_cargo() {
+  local arguments commit upstream_version custom_environment=""
+  arguments="$(printf '%q ' "$@")"
+  commit="$(git -C "$repository" rev-parse HEAD)"
+  upstream_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repository/crates/zed/Cargo.toml" | head -1)"
+  if [[ -n "${build_version:-}" ]]; then
+    custom_environment="-e ZED_CUSTOM_VERSION=$build_version -e RELEASE_VERSION=$build_version+zed.$upstream_version"
+  fi
+  ssh "${ssh_options[@]}" "$host" "bash -s" <<EOF
+set -euo pipefail
+exec nice -n 15 podman run --rm -i --init \
+  --memory=$memory --cpus=$jobs \
+  -v "\$HOME/$remote_root/src:/work/zed" \
+  -v "\$HOME/$remote_root/target:/work/zed/target" \
+  -v "\$HOME/$remote_root/cache:/cache" \
+  -e CARGO_BUILD_JOBS=$jobs \
+  -e CARGO_TERM_COLOR=never \
+  -e ZED_COMMIT_SHA=$commit \
+  -e ZED_UPDATE_EXPLANATION="This is a custom build. Update it with script/vps/run install." \
+  $custom_environment \
+  $image bash -c '
+    set -euo pipefail
+    if ! command -v rustup >/dev/null; then
+      curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+    fi
+    rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install
+    exec cargo --config "target.x86_64-unknown-linux-gnu.rustflags=[\"-C\", \"link-arg=-fuse-ld=mold\"]" "\$@"
+  ' cargo $arguments </dev/null
+EOF
+}
+
+installed_versions() {
+  [[ -d "$versions" ]] || return 0
+  find "$versions" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' \
+    | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V || true
+}
+
+active_version() {
+  [[ -L "$prefix/current" ]] && basename "$(readlink "$prefix/current")" || true
+}
+
+next_version() {
+  local latest
+  latest="$(installed_versions | tail -1)"
+  if [[ -z "$latest" ]]; then
+    echo "1.0.0"
+  else
+    echo "${latest%.*}.$((${latest##*.} + 1))"
+  fi
+}
+
+require_version_format() {
+  if [[ ! "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "Invalid version '$1', expected something like 1.2.0" >&2
+    exit 1
+  fi
+}
+
+download_build() {
+  local version="$1"
+  local staging="$versions/.incoming"
+  mkdir -p "$staging/bin" "$staging/libexec" "$staging/share"
+  rsync -az --partial -e "ssh ${ssh_options[*]}" \
+    "$host:$remote_root/target/release-fast/zed" "$staging/libexec/zed-editor"
+  rsync -az --partial -e "ssh ${ssh_options[*]}" \
+    "$host:$remote_root/target/release-fast/cli" "$staging/bin/zed"
+  install -m644 "$repository/crates/zed/resources/app-icon@2x.png" "$staging/share/zed.png"
+
+  local missing
+  missing="$(ldd "$staging/libexec/zed-editor" "$staging/bin/zed" | grep 'not found' || true)"
+  if [[ -n "$missing" ]]; then
+    echo "The build needs libraries that are missing on this machine:" >&2
+    echo "$missing" >&2
+    exit 1
+  fi
+  "$staging/bin/zed" --version
+  mv -T "$staging" "$versions/$version"
+}
+
+activate_version() {
+  local version="$1" link
+  if [[ ! -x "$versions/$version/libexec/zed-editor" ]]; then
+    echo "Version $version is not installed" >&2
+    exit 1
+  fi
+  for link in "${commands[@]}"; do
+    if [[ -e "$link" && ! -L "$link" ]]; then
+      echo "$link is a regular file, refusing to replace it" >&2
+      exit 1
+    fi
+  done
+
+  ln -sfn "versions/$version" "$prefix/current"
+  mkdir -p "$HOME/.local/bin" "$(dirname "$desktop_file")"
+  for link in "${commands[@]}"; do
+    ln -sfn "$prefix/current/bin/zed" "$link"
+  done
+  cat > "$desktop_file" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Zed $version
+GenericName=Text Editor
+Comment=Custom Zed build $version
+TryExec=$prefix/current/bin/zed
+StartupNotify=true
+StartupWMClass=dev.zed.Zed
+Exec=$prefix/current/bin/zed %U
+Icon=$prefix/current/share/zed.png
+Categories=Utility;TextEditor;Development;IDE;
+Keywords=zed;editor;code;
+MimeType=text/plain;application/x-zerosize;x-scheme-handler/zed;
+Actions=NewWorkspace;
+X-Zed-Custom-Version=$version
+
+[Desktop Action NewWorkspace]
+Exec=$prefix/current/bin/zed --new %U
+Name=Open a new workspace
+EOF
+  update-desktop-database "$(dirname "$desktop_file")" 2>/dev/null || true
+  echo "Active: Zed $version"
+}
+
+prune_versions() {
+  local active version
+  active="$(active_version)"
+  installed_versions | head -n "-$kept_versions" | while read -r version; do
+    [[ "$version" == "$active" ]] || rm -rf -- "${versions:?}/$version"
+  done
+}
+
+uninstall() {
+  local link
+  if [[ -f "$desktop_file" ]] && grep -q '^X-Zed-Custom-Version=' "$desktop_file"; then
+    rm -f -- "$desktop_file"
+    update-desktop-database "$(dirname "$desktop_file")" 2>/dev/null || true
+  fi
+  for link in "${commands[@]}"; do
+    if [[ -L "$link" && "$(readlink "$link")" == "$prefix/"* ]]; then
+      rm -f -- "$link"
+    fi
+  done
+  if [[ -x /usr/bin/zeditor ]]; then
+    echo "The system Zed is active again. Builds are kept in $versions"
+  else
+    echo "No system Zed is installed, so no Zed is active now. Builds are kept in $versions"
+  fi
+}
+
+command="${1:-}"
+[[ -n "$command" ]] || usage
+shift
+
+case "$command" in
+  install)
+    build_version="${1:-$(next_version)}"
+    require_version_format "$build_version"
+    if [[ -e "$versions/$build_version" ]]; then
+      echo "Version $build_version is already installed" >&2
+      exit 1
+    fi
+    echo "Building Zed $build_version"
+    sync_sources
+    ensure_image
+    run_cargo build --locked --profile release-fast --config profile.release-fast.debug=0 \
+      --config 'profile.release-fast.strip="symbols"' -p zed -p cli
+    download_build "$build_version"
+    activate_version "$build_version"
+    prune_versions
+    ;;
+  list)
+    active="$(active_version)"
+    installed_versions | while read -r version; do
+      [[ "$version" == "$active" ]] && echo "$version (active)" || echo "$version"
+    done
+    ;;
+  use)
+    [[ $# -eq 1 ]] || usage
+    require_version_format "$1"
+    activate_version "$1"
+    ;;
+  uninstall) uninstall ;;
+  cargo)
+    [[ $# -gt 0 ]] || usage
+    sync_sources
+    ensure_image
+    run_cargo "$@"
+    ;;
+  *) usage ;;
+esac
