@@ -142,7 +142,10 @@ enum IconSource {
     External(Arc<Path>),
     /// An SVG not embedded in the Zed binary.
     ExternalSvg(SharedString),
+    EmbeddedImage(SharedString),
 }
+
+const MULTICOLOR_ICONS_PREFIX: &str = "icons/symbols/";
 
 #[derive(Clone, IntoElement, RegisterComponent)]
 pub struct Icon {
@@ -169,7 +172,9 @@ impl Icon {
     /// - Other paths are treated as external raster images (from icon themes)
     pub fn from_path(path: impl Into<SharedString>) -> Self {
         let path = path.into();
-        let source = if path.starts_with("icons/") {
+        let source = if path.starts_with(MULTICOLOR_ICONS_PREFIX) {
+            IconSource::EmbeddedImage(path)
+        } else if path.starts_with("icons/") {
             IconSource::Embedded(path)
         } else {
             IconSource::External(Arc::from(PathBuf::from(path.as_ref())))
@@ -194,9 +199,12 @@ impl Icon {
     }
 
     pub fn preload(&self, cx: &mut App) {
-        if let IconSource::External(path) = &self.source {
-            drop(cx.fetch_asset::<ImgResourceLoader>(&Resource::Path(path.clone())));
-        }
+        let resource = match &self.source {
+            IconSource::External(path) => Resource::Path(path.clone()),
+            IconSource::EmbeddedImage(path) => Resource::Embedded(path.clone()),
+            IconSource::Embedded(_) | IconSource::ExternalSvg(_) => return,
+        };
+        drop(cx.fetch_asset::<ImgResourceLoader>(&resource));
     }
 
     pub fn color(mut self, color: Color) -> Self {
@@ -240,6 +248,9 @@ impl RenderOnce for Icon {
         let svg = match self.source {
             IconSource::Embedded(path) => svg().path(path),
             IconSource::ExternalSvg(path) => svg().external_path(path),
+            IconSource::EmbeddedImage(path) => {
+                return img(path).size(self.size).flex_none().into_any_element();
+            }
             IconSource::External(path) => {
                 return img(path)
                     .size(self.size)

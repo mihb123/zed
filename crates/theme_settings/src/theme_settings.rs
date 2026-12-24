@@ -16,9 +16,9 @@ use gpui::{App, Font, HighlightStyle, Pixels, Refineable, px};
 use gpui_util::ResultExt;
 use theme::{
     AccentColors, Appearance, AppearanceContent, DEFAULT_DARK_THEME, DEFAULT_ICON_THEME_NAME,
-    GlobalTheme, LoadThemes, PlayerColor, PlayerColors, StatusColors, SyntaxTheme,
-    SystemAppearance, SystemColors, Theme, ThemeColors, ThemeFamily, ThemeRegistry,
-    ThemeSettingsProvider, ThemeStyles, default_color_scales, try_parse_color,
+    GlobalTheme, LoadThemes, PlayerColor, PlayerColors, SYMBOLS_ICON_MAP_PATH, StatusColors,
+    SyntaxTheme, SystemAppearance, SystemColors, Theme, ThemeColors, ThemeFamily, ThemeRegistry,
+    ThemeSettingsProvider, ThemeStyles, default_color_scales, symbols_icon_theme, try_parse_color,
 };
 
 pub use crate::schema::{
@@ -77,6 +77,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
     if load_user_themes {
         let registry = ThemeRegistry::global(cx);
         load_bundled_themes(&registry);
+        load_bundled_icon_themes(&registry);
     }
 
     let theme = configured_theme(cx);
@@ -237,6 +238,25 @@ pub fn load_bundled_themes(registry: &ThemeRegistry) {
 
         let refined = refine_theme_family(theme_family);
         registry.insert_theme_families([refined]);
+    }
+}
+
+#[allow(missing_docs)]
+pub fn load_bundled_icon_themes(registry: &ThemeRegistry) {
+    let Some(icon_map) = registry
+        .assets()
+        .load(SYMBOLS_ICON_MAP_PATH)
+        .log_err()
+        .flatten()
+    else {
+        return;
+    };
+
+    if let Some(icon_theme) = symbols_icon_theme(&icon_map)
+        .with_context(|| format!("failed to parse icon map at path \"{SYMBOLS_ICON_MAP_PATH}\""))
+        .log_err()
+    {
+        registry.insert_icon_themes([icon_theme]);
     }
 }
 
