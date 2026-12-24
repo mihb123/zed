@@ -1498,21 +1498,26 @@ impl Render for TerminalView {
                         .read(cx)
                         .mouse_mode(event.modifiers.shift, this.mouse_input_mode())
                     {
+                        let has_selected_text = this
+                            .terminal
+                            .read(cx)
+                            .last_content
+                            .selection_text
+                            .as_ref()
+                            .is_some_and(|text| !text.is_empty());
+                        if has_selected_text {
+                            this.terminal
+                                .update(cx, |terminal, _| terminal.copy(Some(false)));
+                            cx.notify();
+                            return;
+                        }
                         let had_selection = this.terminal.read(cx).last_content.selection.is_some();
                         if !had_selection {
                             this.terminal.update(cx, |terminal, _| {
                                 terminal.select_word_at_event_position(event);
                             });
                         }
-                        let has_selection = !had_selection
-                            || this
-                                .terminal
-                                .read(cx)
-                                .last_content
-                                .selection_text
-                                .as_ref()
-                                .is_some_and(|text| !text.is_empty());
-                        this.deploy_context_menu(event.position, has_selection, window, cx);
+                        this.deploy_context_menu(event.position, !had_selection, window, cx);
                         cx.notify();
                     }
                 }),
@@ -2593,6 +2598,42 @@ mod tests {
                 .update(&mut cx, |terminal, _| terminal.take_pty_write_log())
                 .is_empty()
         );
+    }
+
+    #[gpui::test]
+    async fn right_click_copies_selection_and_opens_menu_without_one(cx: &mut TestAppContext) {
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.write_output(b"hello world\n", cx);
+        });
+        cx.run_until_parked();
+        let bounds = terminal.read_with(&cx, |terminal, _| terminal.last_content.terminal_bounds);
+        let start =
+            bounds.bounds.origin + gpui::point(bounds.cell_width * 0.1, bounds.line_height * 0.5);
+        let end =
+            bounds.bounds.origin + gpui::point(bounds.cell_width * 5.1, bounds.line_height * 0.5);
+        cx.simulate_mouse_move(start, None, gpui::Modifiers::default());
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), gpui::Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        cx.simulate_mouse_down(end, MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Right, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("hello".into()),
+        );
+        assert!(terminal_view.read_with(&cx, |view, _| view.context_menu.is_none()));
+        assert!(terminal.read_with(&cx, |terminal, _| terminal.last_content.selection.is_none()));
+
+        cx.simulate_mouse_down(end, MouseButton::Right, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(terminal_view.read_with(&cx, |view, _| view.context_menu.is_some()));
     }
 
     #[gpui::test]
