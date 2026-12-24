@@ -1,0 +1,11 @@
+FROM docker.io/library/ubuntu:26.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates clang cmake curl gettext-base git jq \
+    libasound2-dev libclang-dev libfontconfig-dev libglib2.0-dev libsqlite3-dev \
+    libssl-dev libva-dev libvulkan1 libwayland-dev libx11-xcb-dev \
+    libxkbcommon-x11-dev libzstd-dev lld llvm mold musl-tools ninja-build \
+    perl pkg-config python3 xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+ENV CARGO_HOME=/cache/cargo RUSTUP_HOME=/cache/rustup PATH=/cache/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /work/zed
