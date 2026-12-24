@@ -2,6 +2,7 @@ use std::sync::{Arc, LazyLock};
 
 use collections::HashMap;
 use gpui::SharedString;
+use serde::Deserialize;
 
 use crate::Appearance;
 
@@ -453,4 +454,79 @@ static DEFAULT_ICON_THEME: LazyLock<Arc<IconTheme>> = LazyLock::new(|| {
 /// Returns the default icon theme.
 pub fn default_icon_theme() -> Arc<IconTheme> {
     DEFAULT_ICON_THEME.clone()
+}
+
+#[allow(missing_docs)]
+pub const SYMBOLS_ICON_THEME_NAME: &str = "Symbols";
+
+#[allow(missing_docs)]
+pub const SYMBOLS_ICON_MAP_PATH: &str = "icons/symbols/symbols.json";
+
+#[derive(Deserialize)]
+struct SymbolsIconMap {
+    default: String,
+    extensions: HashMap<String, String>,
+    names: HashMap<String, String>,
+}
+
+#[allow(missing_docs)]
+pub fn symbols_icon_theme(icon_map: &[u8]) -> serde_json::Result<IconTheme> {
+    let SymbolsIconMap {
+        default,
+        extensions,
+        names,
+    } = serde_json::from_slice(icon_map)?;
+
+    let icon_definition = |symbol: &str| IconDefinition {
+        path: format!("icons/symbols/{symbol}.svg").into(),
+    };
+    let mut file_icons: HashMap<String, IconDefinition> = extensions
+        .values()
+        .chain(names.values())
+        .map(|symbol| (symbol.clone(), icon_definition(symbol)))
+        .collect();
+    file_icons.insert("default".into(), icon_definition(&default));
+
+    Ok(IconTheme {
+        id: "symbols".into(),
+        name: SYMBOLS_ICON_THEME_NAME.into(),
+        appearance: Appearance::Dark,
+        directory_icons: DirectoryIcons {
+            collapsed: None,
+            expanded: None,
+        },
+        named_directory_icons: HashMap::default(),
+        chevron_icons: ChevronIcons {
+            collapsed: None,
+            expanded: None,
+        },
+        file_stems: names,
+        file_suffixes: extensions,
+        file_icons,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn symbols_icon_theme_only_references_bundled_icons() {
+        let icon_theme =
+            symbols_icon_theme(include_bytes!("../../../assets/icons/symbols/symbols.json"))
+                .expect("bundled icon map should parse");
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+
+        for icon in icon_theme.file_icons.values() {
+            assert!(assets.join(icon.path.as_ref()).exists(), "{}", icon.path);
+        }
+        for (file, symbol) in icon_theme
+            .file_stems
+            .iter()
+            .chain(&icon_theme.file_suffixes)
+        {
+            assert!(icon_theme.file_icons.contains_key(symbol), "{file}");
+        }
+    }
 }

@@ -28,12 +28,16 @@ impl FileIcons {
     pub fn get_icon(path: &Path, cx: &App) -> Option<SharedString> {
         let this = Self::get(cx);
 
-        let get_icon_from_suffix = |suffix: &str| -> Option<SharedString> {
+        let get_icon_from_exact_suffix = |suffix: &str| -> Option<SharedString> {
             this.icon_theme
                 .file_stems
                 .get(suffix)
                 .or_else(|| this.icon_theme.file_suffixes.get(suffix))
                 .and_then(|typ| this.get_icon_for_type(typ, cx))
+        };
+        let get_icon_from_suffix = |suffix: &str| -> Option<SharedString> {
+            get_icon_from_exact_suffix(suffix)
+                .or_else(|| get_icon_from_exact_suffix(&suffix.to_lowercase()))
         };
         // TODO: Associate a type with the languages and have the file's language
         //       override these associations
@@ -262,6 +266,34 @@ mod tests {
                 expanded.icon,
                 Some("icons/file_icons/folder_open.svg".into())
             );
+        });
+    }
+
+    #[gpui::test]
+    fn test_symbols_icon_theme(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::LoadThemes::JustBase, cx);
+            let icon_theme = theme::symbols_icon_theme(include_bytes!(
+                "../../../assets/icons/symbols/symbols.json"
+            ))
+            .expect("bundled icon map should parse");
+            GlobalTheme::update_icon_theme(cx, Arc::new(icon_theme));
+
+            for (file_name, symbol) in [
+                ("src/Controller/OrderPriceDetailApiController.php", "php"),
+                ("cashFlow.css", "brackets-sky"),
+                ("api.js", "js"),
+                ("_report.html.twig", "twig"),
+                ("README.MD", "markdown"),
+                ("Dockerfile", "docker"),
+                ("some-unknown-file", "document"),
+            ] {
+                assert_eq!(
+                    FileIcons::get_icon(Path::new(file_name), cx),
+                    Some(format!("icons/symbols/{symbol}.svg").into()),
+                    "{file_name}"
+                );
+            }
         });
     }
 

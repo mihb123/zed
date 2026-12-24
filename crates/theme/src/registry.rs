@@ -161,6 +161,11 @@ impl ThemeRegistry {
     /// Registers icon themes for use in tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn register_test_icon_themes(&self, icon_themes: impl IntoIterator<Item = IconTheme>) {
+        self.insert_icon_themes(icon_themes);
+    }
+
+    #[allow(missing_docs)]
+    pub fn insert_icon_themes(&self, icon_themes: impl IntoIterator<Item = IconTheme>) {
         let mut state = self.state.write();
         state.loaded_icon_theme = None;
         for icon_theme in icon_themes {
