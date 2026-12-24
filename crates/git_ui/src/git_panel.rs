@@ -108,6 +108,12 @@ use zed_actions::{
     workspace::{CopyPath, CopyRelativePath},
 };
 
+mod file_symbols;
+mod graph_model;
+mod source_control;
+
+pub(crate) use source_control::tab_decoration;
+
 const GIT_PANEL_KEY: &str = "GitPanel";
 const UPDATE_DEBOUNCE: Duration = Duration::from_millis(50);
 // TODO: We should revise this part. It seems the indentation width is not aligned with the one in project panel
@@ -669,11 +675,23 @@ impl StageIntent {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiffTarget {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffTarget {
     Uncommitted,
     Staged,
     Unstaged,
+}
+
+impl DiffTarget {
+    pub fn for_file(entry: &GitStatusEntry, cx: &App) -> Self {
+        if !source_control::is_enabled(cx) || entry.status.is_conflicted() {
+            Self::Uncommitted
+        } else if entry.status.staging().has_unstaged() {
+            Self::Unstaged
+        } else {
+            Self::Staged
+        }
+    }
 }
 
 impl GitHeaderEntry {
@@ -1182,6 +1200,7 @@ pub struct GitPanel {
     active_tab: GitPanelTab,
     commit_history_scroll_handle: UniformListScrollHandle,
     commit_history: CommitHistory,
+    source_control: source_control::SourceControlState,
     focused_history_entry: Option<usize>,
     history_keyboard_nav: bool,
     _commit_message_buffer_subscription: Option<Subscription>,
@@ -1230,16 +1249,15 @@ pub(crate) fn commit_message_editor(
 ) -> Editor {
     let buffer = cx.new(|cx| MultiBuffer::singleton(commit_message_buffer, cx));
     let max_lines = if in_panel { MAX_PANEL_EDITOR_LINES } else { 18 };
-    let mut commit_editor = Editor::new(
+    let mode = if in_panel && source_control::is_enabled(cx) {
+        source_control::commit_editor_mode()
+    } else {
         EditorMode::AutoHeight {
             min_lines: max_lines,
             max_lines: Some(max_lines),
-        },
-        buffer,
-        None,
-        window,
-        cx,
-    );
+        }
+    };
+    let mut commit_editor = Editor::new(mode, buffer, None, window, cx);
     commit_editor.set_collaboration_hub(Box::new(project));
     commit_editor.set_use_autoclose(false);
     commit_editor.set_show_gutter(false, cx);
@@ -1328,6 +1346,8 @@ impl GitPanel {
             .unwrap_or_default();
 
         cx.new(|cx| {
+            file_symbols::init(cx);
+            source_control::release_incoming_changes_with_panel(cx);
             let focus_handle = cx.focus_handle();
             cx.on_focus(&focus_handle, window, Self::focus_in).detach();
 
@@ -1338,6 +1358,7 @@ impl GitPanel {
             let mut was_folder_indicator = GitPanelSettings::get_global(cx).folder_indicator;
             let mut was_diff_stats = GitPanelSettings::get_global(cx).diff_stats;
             let mut was_commit_editor = GitPanelSettings::get_global(cx).commit_editor;
+            let mut was_layout = GitPanelSettings::get_global(cx).layout;
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
                 let settings = GitPanelSettings::get_global(cx);
                 let sort_by = settings.sort_by;
@@ -1347,6 +1368,10 @@ impl GitPanel {
                 let folder_indicator = settings.folder_indicator;
                 let diff_stats = settings.diff_stats;
                 let commit_editor = settings.commit_editor;
+                let layout = settings.layout;
+                if layout != was_layout {
+                    this.apply_layout(cx);
+                }
                 // Changing the setting is an explicit request, so it wins over
                 // whatever this workspace last persisted.
                 if commit_editor != was_commit_editor {
@@ -1377,7 +1402,7 @@ impl GitPanel {
                     this.bulk_staging.take();
                     update_entries = true;
                 }
-                if (diff_stats != was_diff_stats) || update_entries {
+                if (diff_stats != was_diff_stats) || (layout != was_layout) || update_entries {
                     this.update_visible_entries(window, cx);
                 }
                 if file_icons != was_file_icons || folder_indicator != was_folder_indicator {
@@ -1390,6 +1415,7 @@ impl GitPanel {
                 was_folder_indicator = folder_indicator;
                 was_diff_stats = diff_stats;
                 was_commit_editor = commit_editor;
+                was_layout = layout;
             })
             .detach();
 
@@ -1455,6 +1481,15 @@ impl GitPanel {
                             })
                             .ok();
                     }
+                    GitStoreEvent::RepositoryUpdated(
+                        _,
+                        RepositoryEvent::GraphEvent(_, _)
+                        | RepositoryEvent::BranchListChanged
+                        | RepositoryEvent::TagsChanged,
+                        true,
+                    ) => {
+                        this.refresh_source_control_graph(cx);
+                    }
                     GitStoreEvent::RepositoryUpdated(_, _, _) => {}
                     GitStoreEvent::JobsUpdated
                     | GitStoreEvent::ConflictsUpdated
@@ -1519,6 +1554,7 @@ impl GitPanel {
                 active_tab: GitPanelTab::Changes,
                 commit_history_scroll_handle: UniformListScrollHandle::new(),
                 commit_history: CommitHistory::Loading,
+                source_control: Default::default(),
                 focused_history_entry: None,
                 history_keyboard_nav: false,
                 _commit_message_buffer_subscription: None,
@@ -2094,6 +2130,7 @@ impl GitPanel {
     }
 
     fn scroll_to_selected_entry(&mut self, cx: &mut Context<Self>) {
+        self.show_source_control_selection();
         let Some(selected_entry) = self.selected_entry else {
             cx.notify();
             return;
@@ -2493,7 +2530,7 @@ impl GitPanel {
             .as_ref()
             .is_some_and(|active_repository| active_repository.read(cx).status_summary().count > 0);
         if have_entries && self.selected_entry.is_none() {
-            self.select_first(&menu::SelectFirst, window, cx);
+            self.select_first_without_highlight(window, cx);
         }
     }
 
@@ -2630,9 +2667,23 @@ impl GitPanel {
         let Some(repository) = self.active_repository.clone() else {
             return;
         };
+        let selected_file = self.selected_entry.and_then(|index| {
+            let entry = self.entries.get(index)?.status_entry()?;
+            let target = Self::diff_target_for_section(self.section_for_entry_index(index));
+            Some((entry.repo_path.clone(), target))
+        });
         for entry in self.effective_status_entries() {
+            let target = match &selected_file {
+                Some((repo_path, target))
+                    if source_control::is_enabled(cx) && *repo_path == entry.repo_path =>
+                {
+                    *target
+                }
+                _ => DiffTarget::for_file(&entry, cx),
+            };
             SoloDiffView::open_or_focus(
                 entry,
+                target,
                 repository.clone(),
                 self.workspace.clone(),
                 window,
@@ -3714,6 +3765,10 @@ impl GitPanel {
     }
 
     fn on_commit(&mut self, _: &Commit, window: &mut Window, cx: &mut Context<Self>) {
+        if source_control::is_enabled(cx) {
+            self.source_control_commit(window, cx);
+            return;
+        }
         let is_amend = self.amend_pending;
         if self.commit(&self.commit_editor.focus_handle(cx), window, cx) {
             if is_amend {
@@ -4052,6 +4107,9 @@ impl GitPanel {
             .and_then(|repo| repo.read(cx).merge.message.as_ref())
         {
             return Some(merge_message.to_string());
+        }
+        if source_control::is_enabled(cx) {
+            return None;
         }
 
         let git_status_entry = if let Some(staged_entry) = &self.single_staged_entry {
@@ -5348,6 +5406,7 @@ impl GitPanel {
         self.active_repository = new_active_repository;
         self.reopen_commit_buffer(window, cx);
         self.preload_commit_history(cx);
+        self.refresh_source_control_graph(cx);
         if self.active_tab == GitPanelTab::History {
             self.load_commit_history(cx);
         }
@@ -5403,7 +5462,7 @@ impl GitPanel {
                         git_panel.commit_editor = cx.new(|cx| {
                             commit_message_editor(
                                 buffer.clone(),
-                                git_panel.suggest_commit_message(cx).map(SharedString::from),
+                                Some(git_panel.commit_placeholder(cx).into()),
                                 git_panel.project.clone(),
                                 true,
                                 window,
@@ -5473,6 +5532,7 @@ impl GitPanel {
     }
 
     fn update_visible_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_tab_decorations(cx);
         let path_style = self.project.read(cx).path_style(cx);
         let selected_change = self.selected_entry.and_then(|index| {
             let entry = self.entries.get(index)?.status_entry()?;
@@ -5645,8 +5705,11 @@ impl GitPanel {
             self.single_tracked_entry = tracked_entries.pop();
         }
 
+        let source_control_layout = source_control::is_enabled(cx);
         if !is_tree_view {
             let sort_entries = |entries: &mut Vec<GitStatusEntry>| match sort_by {
+                GitPanelSortBy::Path if source_control_layout => entries
+                    .sort_by(|a, b| source_control::compare_paths(&a.repo_path, &b.repo_path)),
                 GitPanelSortBy::Path => entries.sort_by(|a, b| a.repo_path.cmp(&b.repo_path)),
                 GitPanelSortBy::Name => entries.sort_by(|a, b| {
                     a.repo_path
@@ -5724,6 +5787,7 @@ impl GitPanel {
             group_by_staging_state
                 && has_any_section_entries
                 && matches!(section, Section::Staged | Section::Unstaged)
+                && !(source_control_layout && section == Section::Staged)
         };
 
         match &mut self.view_mode {
@@ -5755,7 +5819,7 @@ impl GitPanel {
                         );
                     }
 
-                    if entries.is_empty() {
+                    if entries.is_empty() && !source_control_layout {
                         push_entry(
                             self,
                             GitListEntry::EmptySection(section),
@@ -5800,7 +5864,7 @@ impl GitPanel {
                         );
                     }
 
-                    if entries.is_empty() {
+                    if entries.is_empty() && !source_control_layout {
                         push_entry(
                             self,
                             GitListEntry::EmptySection(section),
@@ -5865,8 +5929,7 @@ impl GitPanel {
         self.select_first_entry_if_none(window, cx);
         self.select_last_entry_if_out_of_bounds(window, cx);
 
-        let suggested_commit_message = self.suggest_commit_message(cx);
-        let placeholder_text = suggested_commit_message.unwrap_or("Enter commit message".into());
+        let placeholder_text = self.commit_placeholder(cx);
 
         self.commit_editor.update(cx, |editor, cx| {
             editor.set_placeholder_text(&placeholder_text, window, cx)
@@ -7389,7 +7452,7 @@ impl GitPanel {
     }
 
     fn set_active_tab(&mut self, tab: GitPanelTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab == tab {
+        if self.active_tab == tab || source_control::is_enabled(cx) {
             return;
         }
         self.active_tab = tab;
@@ -8203,6 +8266,9 @@ impl GitPanel {
         let checkbox_id: ElementId = ElementId::Name(format!("header_{}_checkbox", ix).into());
         let group_name: SharedString = format!("header_{}", ix).into();
         let section = header.header;
+        if source_control::is_enabled(cx) {
+            return self.render_source_control_section(ix, section, has_write_access, cx);
+        }
         let weak = cx.weak_entity();
         let checkbox_weak = weak.clone();
         let stage_intent = StageIntent::for_section(section);
@@ -8577,6 +8643,16 @@ impl GitPanel {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if source_control::is_enabled(cx) {
+            return self.render_source_control_entry(
+                ix,
+                entry,
+                depth,
+                has_write_access,
+                window,
+                cx,
+            );
+        }
         let settings = GitPanelSettings::get_global(cx);
         let tree_view = settings.tree_view;
         let path_style = self.project.read(cx).path_style(cx);
@@ -9317,6 +9393,7 @@ impl Render for GitPanel {
         let project = self.project.read(cx);
         let has_entries = !self.entries.is_empty();
         let has_write_access = self.has_write_access(cx);
+        let source_control_layout = source_control::is_enabled(cx);
 
         #[cfg(feature = "call")]
         let has_co_authors = self
@@ -9407,10 +9484,14 @@ impl Render for GitPanel {
             .child(
                 v_flex()
                     .size_full()
-                    .when(!self.commit_editor_expanded, |this| {
-                        this.child(self.render_tab_bar(cx))
-                    })
+                    .when(
+                        !self.commit_editor_expanded && !source_control_layout,
+                        |this| this.child(self.render_tab_bar(cx)),
+                    )
                     .map(|this| match self.active_tab {
+                        _ if source_control_layout => {
+                            this.child(self.render_source_control(window, cx))
+                        }
                         GitPanelTab::Changes => this
                             .children(self.render_changes_header(window, cx))
                             .when(!self.commit_editor_expanded, |this| {
@@ -12141,6 +12222,102 @@ mod tests {
             assert_eq!(workspace.items_of_type::<StagedDiff>(cx).count(), 1);
             assert_eq!(workspace.items_of_type::<UnstagedDiff>(cx).count(), 1);
             assert_eq!(workspace.items_of_type::<ProjectDiff>(cx).count(), 0);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_source_control_layout_opens_the_clicked_side(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "partial.rs": "one\nworktree\n",
+            }),
+        )
+        .await;
+        let git_dir = Path::new(path!("/project/.git"));
+        fs.set_head_for_repo(git_dir, &[("partial.rs", "one\n".into())], "head");
+        fs.set_index_for_repo(git_dir, &[("partial.rs", "one\nindex\n".into())]);
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.update(|_window, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().layout =
+                        Some(settings::GitPanelLayout::SourceControl);
+                })
+            });
+        });
+        cx.run_until_parked();
+
+        let panel = workspace.update_in(&mut cx, GitPanel::new);
+        await_git_panel_entries(&panel, &mut cx).await;
+
+        let mut open_section = |section| {
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.selected_entry =
+                    panel.entry_by_path_in_section(&repo_path("partial.rs"), section);
+                assert!(panel.selected_entry.is_some());
+                panel.open_solo_diff(&menu::SecondaryConfirm, window, cx);
+            });
+            cx.run_until_parked();
+            workspace.read_with(&cx, |workspace, cx| {
+                let solo_diff = workspace
+                    .active_item_as::<SoloDiffView>(cx)
+                    .expect("SoloDiffView should be active");
+                let editor = solo_diff
+                    .act_as_type(TypeId::of::<Editor>(), cx)
+                    .and_then(|entity| entity.downcast::<Editor>().ok())
+                    .expect("SoloDiffView should expose its editor");
+                let text = editor.read(cx).buffer().read(cx).snapshot(cx).text();
+                (
+                    solo_diff.read(cx).tab_content_text(0, cx).to_string(),
+                    solo_diff.read(cx).capability(cx).editable(),
+                    text.contains("index"),
+                    text.contains("worktree"),
+                    workspace.items_of_type::<SoloDiffView>(cx).count(),
+                )
+            })
+        };
+
+        assert_eq!(
+            open_section(Section::Staged),
+            ("partial.rs (Index)".to_string(), false, true, false, 1)
+        );
+        let (title, editable, _, shows_worktree, tab_count) = open_section(Section::Unstaged);
+        assert_eq!(title, "partial.rs (Working Tree)");
+        assert!(editable);
+        assert!(shows_worktree);
+        assert_eq!(tab_count, 2);
+        assert_eq!(open_section(Section::Staged).4, 2);
+
+        let project_path = project.read_with(&cx, |project, cx| {
+            project
+                .find_project_path(path!("/project/partial.rs"), cx)
+                .expect("partial.rs should have a project path")
+        });
+        cx.update(|_, cx| {
+            let decoration =
+                tab_decoration(&project, &project_path, cx).expect("changed file has a suffix");
+            assert_eq!(decoration.suffix, "M");
+        });
+
+        let incoming = HashMap::from_iter([(repo_path("partial.rs"), 'M')]);
+        panel.update(&mut cx, |panel, cx| {
+            panel.set_incoming_changes(incoming, cx)
+        });
+        cx.update(|_, cx| {
+            let decoration =
+                tab_decoration(&project, &project_path, cx).expect("changed file has a suffix");
+            assert_eq!(decoration.suffix, "↓M, M");
         });
     }
 

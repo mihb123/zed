@@ -3,8 +3,8 @@ use gpui::Pixels;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{
-    FolderIndicator, GitPanelClickBehavior, GitPanelCommitEditor, GitPanelGroupBy, GitPanelSortBy,
-    IntoGpui, RegisterSetting, Settings, StatusStyle,
+    FolderIndicator, GitPanelClickBehavior, GitPanelCommitEditor, GitPanelGroupBy, GitPanelLayout,
+    GitPanelSortBy, IntoGpui, RegisterSetting, Settings, StatusStyle,
 };
 use ui::scrollbars::{ScrollbarVisibility, ShowScrollbar};
 use workspace::dock::DockPosition;
@@ -34,6 +34,7 @@ pub struct GitPanelSettings {
     pub commit_title_max_length: usize,
     pub entry_primary_click_action: GitPanelClickBehavior,
     pub commit_editor: GitPanelCommitEditor,
+    pub layout: GitPanelLayout,
 }
 
 #[derive(Default)]
@@ -59,6 +60,7 @@ impl ScrollbarVisibility for GitPanelScrollbarAccessor {
 impl Settings for GitPanelSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         let git_panel = content.git_panel.clone().unwrap();
+        let layout = git_panel.layout.unwrap();
         Self {
             button: git_panel.button.unwrap(),
             dock: git_panel.dock.unwrap().into(),
@@ -75,7 +77,10 @@ impl Settings for GitPanelSettings {
             },
             fallback_branch_name: git_panel.fallback_branch_name.unwrap(),
             sort_by: git_panel.sort_by.unwrap(),
-            group_by: git_panel.group_by.unwrap(),
+            group_by: match layout {
+                GitPanelLayout::Classic => git_panel.group_by.unwrap(),
+                GitPanelLayout::SourceControl => GitPanelGroupBy::Staging,
+            },
             collapse_untracked_diff: git_panel.collapse_untracked_diff.unwrap(),
             tree_view: git_panel.tree_view.unwrap(),
             diff_stats: git_panel.diff_stats.unwrap(),
@@ -84,6 +89,7 @@ impl Settings for GitPanelSettings {
             commit_title_max_length: git_panel.commit_title_max_length.unwrap(),
             entry_primary_click_action: git_panel.entry_primary_click_action.unwrap(),
             commit_editor: git_panel.commit_editor.unwrap(),
+            layout,
         }
     }
 }

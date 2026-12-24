@@ -1,21 +1,29 @@
-use crate::{git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings, git_status_icon};
+use crate::{
+    git_panel::{DiffTarget, GitStatusEntry},
+    git_panel_settings::GitPanelSettings,
+    git_status_icon,
+    staged_diff::StagedDiffHunkRenderer,
+    unstaged_diff::UnstagedDiffHunkRenderer,
+};
 use anyhow::{Context as _, Result};
-use buffer_diff::DiffHunkSecondaryStatus;
+use buffer_diff::{BufferDiffEvent, DiffHunkSecondaryStatus};
 use editor::{
-    DiffStyleControls, Direction, Editor, EditorEvent, EditorSettings, SplittableEditor,
-    ToggleSplitDiff,
+    DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
+    EditorSettings, SplittableEditor, ToggleSplitDiff,
     actions::{GoToHunk, GoToPreviousHunk},
     file_status_label_color,
 };
+use file_icons::FileIcons;
 use git::{
     Commit, Restore, StageAndNext, StageFile, ToggleStaged, UnstageAndNext, UnstageFile,
-    repository::RepoPath, status::StageStatus,
+    repository::RepoPath,
+    status::{FileStatus, StageStatus, StatusCode},
 };
 use gpui::{
     Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
     HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
 };
-use language::{Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point};
+use language::{Anchor, Buffer, Capability, HighlightedText, OffsetRangeExt as _, Point};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
 use project::{
     Project, ProjectPath,
@@ -32,7 +40,7 @@ use util::paths::{PathExt as _, PathStyle};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
-    item::{ItemEvent, SaveOptions},
+    item::{ItemEvent, ItemSettings, SaveOptions},
     notifications::NotifyTaskExt,
     searchable::SearchableItemHandle,
 };
@@ -41,17 +49,42 @@ pub struct SoloDiffView {
     repository: Entity<Repository>,
     repository_id: RepositoryId,
     repo_path: RepoPath,
+    target: DiffTarget,
+    file_buffer: Entity<Buffer>,
     buffer: Entity<Buffer>,
     diff: Entity<buffer_diff::BufferDiff>,
     editor: Entity<SplittableEditor>,
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     _settings_subscription: Subscription,
+    _diff_subscription: Option<Subscription>,
+}
+
+fn tab_suffix(target: DiffTarget, status: Option<FileStatus>) -> Option<&'static str> {
+    match target {
+        DiffTarget::Uncommitted => None,
+        DiffTarget::Staged => Some(match status {
+            Some(FileStatus::Tracked(tracked)) if tracked.index_status == StatusCode::Deleted => {
+                "(Deleted)"
+            }
+            _ => "(Index)",
+        }),
+        DiffTarget::Unstaged => Some(match status {
+            Some(FileStatus::Untracked) => "(Untracked)",
+            Some(FileStatus::Tracked(tracked)) => match tracked.worktree_status {
+                StatusCode::Deleted => "(Deleted)",
+                StatusCode::TypeChanged => "(Type changed)",
+                _ => "(Working Tree)",
+            },
+            _ => "(Working Tree)",
+        }),
+    }
 }
 
 impl SoloDiffView {
     pub fn open_or_focus(
         entry: GitStatusEntry,
+        target: DiffTarget,
         repository: Entity<Repository>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
@@ -64,7 +97,10 @@ impl SoloDiffView {
         let existing = workspace_entity
             .read(cx)
             .items_of_type::<SoloDiffView>(cx)
-            .find(|item| item.read(cx).matches(&repository, &entry.repo_path, cx));
+            .find(|item| {
+                item.read(cx)
+                    .matches(&repository, &entry.repo_path, target, cx)
+            });
         if let Some(existing) = existing {
             workspace_entity.update(cx, |workspace, cx| {
                 workspace.activate_item(&existing, true, true, window, cx);
@@ -86,16 +122,36 @@ impl SoloDiffView {
         let project = workspace_entity.read(cx).project().clone();
         let repo_path = entry.repo_path;
         window.spawn(cx, async move |cx| {
-            let buffer = project
+            let file_buffer = project
                 .update(cx, |project, cx| {
                     project.open_buffer(project_path.clone(), cx)
                 })
                 .await?;
-            let diff = project
-                .update(cx, |project, cx| {
-                    project.open_uncommitted_diff(buffer.clone(), cx)
-                })
-                .await?;
+            let (diff, buffer) = match target {
+                DiffTarget::Uncommitted => {
+                    let diff = project
+                        .update(cx, |project, cx| {
+                            project.open_uncommitted_diff(file_buffer.clone(), cx)
+                        })
+                        .await?;
+                    (diff, file_buffer.clone())
+                }
+                DiffTarget::Unstaged => {
+                    let diff = project
+                        .update(cx, |project, cx| {
+                            project.open_unstaged_diff(file_buffer.clone(), cx)
+                        })
+                        .await?;
+                    (diff, file_buffer.clone())
+                }
+                DiffTarget::Staged => {
+                    project
+                        .update(cx, |project, cx| {
+                            project.open_staged_diff(file_buffer.clone(), cx)
+                        })
+                        .await?
+                }
+            };
 
             workspace_entity.update_in(cx, |workspace, window, cx| {
                 let workspace_handle = cx.entity();
@@ -104,6 +160,8 @@ impl SoloDiffView {
                         project,
                         repository,
                         repo_path,
+                        target,
+                        file_buffer,
                         buffer,
                         diff,
                         workspace_handle,
@@ -122,6 +180,8 @@ impl SoloDiffView {
         project: Entity<Project>,
         repository: Entity<Repository>,
         repo_path: RepoPath,
+        target: DiffTarget,
+        file_buffer: Entity<Buffer>,
         buffer: Entity<Buffer>,
         diff: Entity<buffer_diff::BufferDiff>,
         workspace: Entity<Workspace>,
@@ -141,7 +201,14 @@ impl SoloDiffView {
                 window,
                 cx,
             );
+            let hunk_renderer: Arc<dyn DiffHunkRenderer> = match target {
+                DiffTarget::Uncommitted => Arc::new(DefaultDiffHunkRenderer),
+                DiffTarget::Staged => Arc::new(StagedDiffHunkRenderer),
+                DiffTarget::Unstaged => Arc::new(UnstagedDiffHunkRenderer),
+            };
+            editor.set_diff_hunk_renderer(Some(hunk_renderer), cx);
             editor.rhs_editor().update(cx, |editor, cx| {
+                editor.set_read_only(target == DiffTarget::Staged);
                 editor.set_should_serialize(false, cx);
                 editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
                 let snapshot = editor.snapshot(window, cx);
@@ -172,16 +239,26 @@ impl SoloDiffView {
                 }
             });
 
+        let diff_subscription = (target == DiffTarget::Staged).then(|| {
+            cx.subscribe(&diff, |this, _, event, cx| match event {
+                BufferDiffEvent::DiffChanged(_) => this.refresh_excerpts(cx),
+                BufferDiffEvent::BaseTextChanged => {}
+            })
+        });
+
         Self {
             repository,
             repository_id,
             repo_path,
+            target,
+            file_buffer,
             buffer,
             diff,
             editor,
             workspace: workspace.downgrade(),
             showing_full_file,
             _settings_subscription: settings_subscription,
+            _diff_subscription: diff_subscription,
         }
     }
 
@@ -238,31 +315,72 @@ impl SoloDiffView {
             return;
         }
 
+        self.showing_full_file = showing_full_file;
+        self.editor.update(cx, |editor, cx| {
+            editor.remove_excerpts_for_path(PathKey::for_buffer(&self.buffer, cx), cx);
+            editor.rhs_editor().update(cx, |editor, cx| {
+                editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
+            });
+        });
+        self.refresh_excerpts(cx);
+    }
+
+    fn refresh_excerpts(&mut self, cx: &mut Context<Self>) {
         let (ranges, context_line_count) =
-            Self::excerpt_ranges(&self.buffer, &self.diff, showing_full_file, cx);
+            Self::excerpt_ranges(&self.buffer, &self.diff, self.showing_full_file, cx);
 
         self.editor.update(cx, |editor, cx| {
-            let path = PathKey::for_buffer(&self.buffer, cx);
-            editor.remove_excerpts_for_path(path.clone(), cx);
             editor.update_excerpts_for_path(
-                path,
+                PathKey::for_buffer(&self.buffer, cx),
                 self.buffer.clone(),
                 ranges,
                 context_line_count,
                 self.diff.clone(),
                 cx,
             );
-            editor.rhs_editor().update(cx, |editor, cx| {
-                editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
-            });
         });
-
-        self.showing_full_file = showing_full_file;
         cx.notify();
     }
 
-    fn matches(&self, repository: &Entity<Repository>, repo_path: &RepoPath, cx: &App) -> bool {
-        self.repository_id == repository.read(cx).id && &self.repo_path == repo_path
+    fn matches(
+        &self,
+        repository: &Entity<Repository>,
+        repo_path: &RepoPath,
+        target: DiffTarget,
+        cx: &App,
+    ) -> bool {
+        self.repository_id == repository.read(cx).id
+            && &self.repo_path == repo_path
+            && self.target == target
+    }
+
+    fn file_name(&self, cx: &App) -> String {
+        self.file_buffer
+            .read(cx)
+            .file()
+            .and_then(|file| {
+                Some(
+                    file.full_path(cx)
+                        .file_name()?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
+            .unwrap_or_else(|| {
+                self.repo_path
+                    .as_ref()
+                    .display(PathStyle::local())
+                    .into_owned()
+            })
+    }
+
+    fn title_suffix(&self, cx: &App) -> Option<&'static str> {
+        let status = self
+            .repository
+            .read(cx)
+            .status_for_path(&self.repo_path)
+            .map(|entry| entry.status);
+        tab_suffix(self.target, status)
     }
 
     fn button_states(&self, cx: &App) -> SoloDiffButtonStates {
@@ -294,6 +412,17 @@ impl SoloDiffView {
         let mut stage = false;
         let mut unstage = false;
         for hunk in editor.diff_hunks_in_ranges(&ranges, &snapshot) {
+            match self.target {
+                DiffTarget::Uncommitted => {}
+                DiffTarget::Staged => {
+                    unstage = true;
+                    continue;
+                }
+                DiffTarget::Unstaged => {
+                    stage = true;
+                    continue;
+                }
+            }
             match hunk.status.secondary {
                 DiffHunkSecondaryStatus::HasSecondaryHunk
                 | DiffHunkSecondaryStatus::SecondaryHunkAdditionPending => {
@@ -320,7 +449,7 @@ impl SoloDiffView {
         SoloDiffButtonStates {
             stage,
             unstage,
-            restore: stage || unstage,
+            restore: (stage || unstage) && self.target != DiffTarget::Staged,
             prev_next,
             selection,
             stage_file: stage_status.has_unstaged(),
@@ -373,45 +502,50 @@ impl Focusable for SoloDiffView {
 impl Item for SoloDiffView {
     type Event = EditorEvent;
 
-    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::Diff).color(Color::Muted))
+    fn tab_icon(&self, _window: &Window, cx: &App) -> Option<Icon> {
+        ItemSettings::get_global(cx)
+            .file_icons
+            .then(|| FileIcons::get_icon(self.repo_path.as_std_path(), cx))
+            .flatten()
+            .map(Icon::from_path)
+            .or_else(|| Some(Icon::new(IconName::Diff).color(Color::Muted)))
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        self.buffer
+        let file_name = self.file_name(cx);
+        match self.title_suffix(cx) {
+            Some(suffix) => format!("{file_name} {suffix}").into(),
+            None => file_name.into(),
+        }
+    }
+
+    fn suggested_filename(&self, cx: &App) -> SharedString {
+        self.file_name(cx).into()
+    }
+
+    fn capability(&self, _: &App) -> Capability {
+        match self.target {
+            DiffTarget::Staged => Capability::ReadOnly,
+            DiffTarget::Uncommitted | DiffTarget::Unstaged => Capability::ReadWrite,
+        }
+    }
+
+    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
+        let path = self
+            .file_buffer
             .read(cx)
             .file()
-            .and_then(|file| {
-                Some(
-                    file.full_path(cx)
-                        .file_name()?
-                        .to_string_lossy()
-                        .to_string(),
-                )
-            })
+            .map(|file| file.full_path(cx).compact().to_string_lossy().into_owned())
             .unwrap_or_else(|| {
                 self.repo_path
                     .as_ref()
                     .display(PathStyle::local())
                     .into_owned()
-            })
-            .into()
-    }
-
-    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
-        Some(
-            self.buffer
-                .read(cx)
-                .file()
-                .map(|file| file.full_path(cx).compact().to_string_lossy().into_owned())
-                .unwrap_or_else(|| {
-                    self.repo_path
-                        .as_ref()
-                        .display(PathStyle::local())
-                        .into_owned()
-                })
-                .into(),
-        )
+            });
+        Some(match self.title_suffix(cx) {
+            Some(suffix) => format!("{path} {suffix}").into(),
+            None => path.into(),
+        })
     }
 
     fn to_item_events(event: &EditorEvent, f: &mut dyn FnMut(ItemEvent)) {
@@ -535,7 +669,7 @@ impl Item for SoloDiffView {
     }
 
     fn can_save(&self, cx: &App) -> bool {
-        self.editor.read(cx).rhs_editor().read(cx).can_save(cx)
+        self.target != DiffTarget::Staged && self.editor.read(cx).rhs_editor().read(cx).can_save(cx)
     }
 
     fn save(
@@ -717,8 +851,46 @@ struct SoloDiffButtonStates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use git::status::TrackedStatus;
     use gpui::TestAppContext;
     use multi_buffer::MultiBufferRow;
+
+    #[test]
+    fn test_tab_suffix_names_the_compared_side() {
+        let tracked = |index_status, worktree_status| {
+            Some(FileStatus::Tracked(TrackedStatus {
+                index_status,
+                worktree_status,
+            }))
+        };
+        let partially_staged = tracked(StatusCode::Modified, StatusCode::Modified);
+        let deleted_after_staging = tracked(StatusCode::Added, StatusCode::Deleted);
+        let staged_deletion = tracked(StatusCode::Deleted, StatusCode::Unmodified);
+
+        for (target, status, expected) in [
+            (DiffTarget::Uncommitted, partially_staged, None),
+            (DiffTarget::Staged, partially_staged, Some("(Index)")),
+            (
+                DiffTarget::Unstaged,
+                partially_staged,
+                Some("(Working Tree)"),
+            ),
+            (DiffTarget::Staged, deleted_after_staging, Some("(Index)")),
+            (
+                DiffTarget::Unstaged,
+                deleted_after_staging,
+                Some("(Deleted)"),
+            ),
+            (DiffTarget::Staged, staged_deletion, Some("(Deleted)")),
+            (
+                DiffTarget::Unstaged,
+                Some(FileStatus::Untracked),
+                Some("(Untracked)"),
+            ),
+        ] {
+            assert_eq!(tab_suffix(target, status), expected);
+        }
+    }
 
     #[gpui::test]
     fn test_changes_only_multibuffer_has_one_buffer_and_expand_controls(cx: &mut TestAppContext) {

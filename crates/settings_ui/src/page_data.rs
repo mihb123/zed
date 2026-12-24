@@ -6513,7 +6513,7 @@ fn panels_page() -> SettingsPage {
         ]
     }
 
-    fn git_panel_section() -> [SettingsPageItem; 19] {
+    fn git_panel_section() -> [SettingsPageItem; 20] {
         [
             SettingsPageItem::SectionHeader("Git Panel"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -6789,6 +6789,20 @@ fn panels_page() -> SettingsPage {
                             .git_panel
                             .get_or_insert_default()
                             .commit_editor = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Layout",
+                description: "Classic Zed layout, or a source control layout with staged changes and an embedded commit graph.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("git_panel.layout"),
+                    pick: |settings_content| settings_content.git_panel.as_ref()?.layout.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.git_panel.get_or_insert_default().layout = value;
                     },
                 }),
                 metadata: None,
