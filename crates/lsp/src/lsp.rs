@@ -57,6 +57,34 @@ pub const DEFAULT_LSP_REQUEST_TIMEOUT: Duration =
 /// The shutdown timeout for LSP servers (including Prettier/Copilot).
 const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+enum InitializeWithPullDiagnosticTags {}
+
+impl request::Request for InitializeWithPullDiagnosticTags {
+    type Params = Value;
+    type Result = InitializeResult;
+    const METHOD: &'static str = request::Initialize::METHOD;
+}
+
+fn supported_diagnostic_tags() -> TagSupport<DiagnosticTag> {
+    TagSupport {
+        value_set: vec![DiagnosticTag::UNNECESSARY, DiagnosticTag::DEPRECATED],
+    }
+}
+
+fn initialize_params_with_pull_diagnostic_tags(params: InitializeParams) -> Result<Value> {
+    let mut params = serde_json::to_value(params)?;
+    if let Some(pull_diagnostic_capabilities) = params
+        .pointer_mut("/capabilities/textDocument/diagnostic")
+        .and_then(Value::as_object_mut)
+    {
+        pull_diagnostic_capabilities.insert(
+            "tagSupport".to_string(),
+            serde_json::to_value(supported_diagnostic_tags())?,
+        );
+    }
+    Ok(params)
+}
+
 pub fn workspace_folder_for_uri(uri: Uri) -> WorkspaceFolder {
     let name = uri
         .to_file_path()
@@ -1060,9 +1088,7 @@ impl LanguageServer {
                         related_information: Some(true),
                         version_support: Some(true),
                         data_support: Some(true),
-                        tag_support: Some(TagSupport {
-                            value_set: vec![DiagnosticTag::UNNECESSARY, DiagnosticTag::DEPRECATED],
-                        }),
+                        tag_support: Some(supported_diagnostic_tags()),
                         code_description_support: Some(true),
                     }),
                     formatting: Some(DynamicRegistrationClientCapabilities {
@@ -1172,8 +1198,9 @@ impl LanguageServer {
         cx: &App,
     ) -> Task<Result<Arc<Self>>> {
         cx.background_spawn(async move {
+            let params = initialize_params_with_pull_diagnostic_tags(params)?;
             let response = self
-                .request::<request::Initialize>(params, timeout)
+                .request::<InitializeWithPullDiagnosticTags>(params, timeout)
                 .await
                 .into_response()
                 .with_context(|| {
@@ -2530,6 +2557,43 @@ mod tests {
             serde_json::to_string(&no_tag).unwrap(),
             "{\"jsonrpc\":\"\",\"id\":0,\"error\":null}"
         );
+    }
+
+    #[gpui::test]
+    async fn test_initialize_params_declare_pull_diagnostic_tags(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+        });
+        let (server, _fake) = FakeLanguageServer::new(
+            LanguageServerId(0),
+            LanguageServerBinary {
+                path: "path/to/language-server".into(),
+                arguments: vec![],
+                env: None,
+            },
+            "test-lsp".to_string(),
+            Default::default(),
+            &mut cx.to_async(),
+        );
+        let pull_diagnostic_capabilities = |pull_diagnostics| {
+            let params =
+                cx.update(|cx| server.default_initialize_params(pull_diagnostics, false, cx));
+            initialize_params_with_pull_diagnostic_tags(params)
+                .expect("initialize params should serialize")
+                .pointer("/capabilities/textDocument/diagnostic")
+                .cloned()
+        };
+
+        assert_eq!(
+            pull_diagnostic_capabilities(true),
+            Some(json!({
+                "dynamicRegistration": true,
+                "relatedDocumentSupport": true,
+                "markupMessageSupport": true,
+                "tagSupport": { "valueSet": [1, 2] },
+            }))
+        );
+        assert_eq!(pull_diagnostic_capabilities(false), None);
     }
 
     #[gpui::test]
