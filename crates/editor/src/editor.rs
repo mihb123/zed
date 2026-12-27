@@ -1190,6 +1190,7 @@ pub struct Editor {
     pub change_list: ChangeList,
     inline_value_cache: InlineValueCache,
     number_deleted_lines: bool,
+    show_diff_line_numbers: bool,
 
     selection_drag_state: SelectionDragState,
     colors: Option<LspColorData>,
@@ -1261,6 +1262,7 @@ pub struct EditorSnapshot {
     sticky_line_number_digits: usize,
     show_line_numbers: Option<bool>,
     number_deleted_lines: bool,
+    show_diff_line_numbers: bool,
     show_git_diff_gutter: Option<bool>,
     show_code_actions: Option<bool>,
     show_runnables: Option<bool>,
@@ -1290,6 +1292,8 @@ pub struct NavigationOverlayLabel {
     pub x_offset: Pixels,
     pub scale_factor: f32,
 }
+
+pub(crate) const DIFF_LINE_NUMBER_SPACING: f32 = 4.;
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct GutterDimensions {
@@ -2592,6 +2596,7 @@ impl Editor {
             accent_data: None,
             bracket_fetched_tree_sitter_chunks: HashMap::default(),
             number_deleted_lines: false,
+            show_diff_line_numbers: false,
             refresh_matching_bracket_highlights_task: Task::ready(()),
             refresh_document_symbols_task: Task::ready(()).shared(),
             lsp_document_links: LspDocumentLinks::new(cx),
@@ -3153,6 +3158,7 @@ impl Editor {
                 .map_or(0, |hold| hold.min_line_number_digits),
             show_line_numbers: self.show_line_numbers,
             number_deleted_lines: self.number_deleted_lines,
+            show_diff_line_numbers: self.show_diff_line_numbers,
             show_git_diff_gutter: self.show_git_diff_gutter,
             semantic_tokens_enabled: self.semantic_token_state.enabled(),
             show_code_actions: self.show_code_actions,
@@ -12354,8 +12360,26 @@ impl EditorSnapshot {
         self.scroll_anchor.scroll_position(&self.display_snapshot)
     }
 
+    pub(crate) fn shows_diff_line_numbers(&self) -> bool {
+        self.show_diff_line_numbers && self.display_snapshot.companion_snapshot().is_none()
+    }
+
+    fn widest_base_text_line_number(&self) -> u32 {
+        let buffer_snapshot = self.buffer_snapshot();
+        buffer_snapshot
+            .all_buffer_ids()
+            .filter_map(|buffer_id| buffer_snapshot.diff_for_buffer_id(buffer_id))
+            .map(|diff| diff.base_text().max_point().row + 1)
+            .max()
+            .unwrap_or(1)
+    }
+
     pub fn max_line_number_width(&self, style: &EditorStyle, window: &mut Window) -> Pixels {
-        let digit_count = self.widest_line_number().ilog10() + 1;
+        let mut widest_line_number = self.widest_line_number();
+        if self.shows_diff_line_numbers() {
+            widest_line_number = widest_line_number.max(self.widest_base_text_line_number());
+        }
+        let digit_count = widest_line_number.ilog10() + 1;
         column_pixels(style, digit_count as usize, window)
     }
 
@@ -12388,8 +12412,14 @@ impl EditorSnapshot {
                     .min_line_number_digits
                     .max(self.sticky_line_number_digits);
                 let min_width_for_number_on_gutter = ch_advance * min_digits as f32;
-                self.max_line_number_width(style, window)
-                    .max(min_width_for_number_on_gutter)
+                let number_width = self
+                    .max_line_number_width(style, window)
+                    .max(min_width_for_number_on_gutter);
+                if self.shows_diff_line_numbers() {
+                    number_width * 2. + ch_advance * DIFF_LINE_NUMBER_SPACING
+                } else {
+                    number_width
+                }
             } else {
                 0.0.into()
             };

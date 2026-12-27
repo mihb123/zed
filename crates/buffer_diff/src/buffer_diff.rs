@@ -17,7 +17,8 @@ use text::{
 };
 use util::{ResultExt, debug_panic};
 
-pub const MAX_WORD_DIFF_LINE_COUNT: usize = 5;
+pub const MAX_WORD_DIFF_LINE_COUNT: usize = 100;
+pub const MAX_WORD_DIFF_BYTES: usize = 16 * 1024;
 
 pub struct BufferDiff {
     pub buffer_id: BufferId,
@@ -1336,8 +1337,13 @@ impl HunkSink<'_> {
 
         let (base_word_diffs, buffer_word_diffs) = if let Some(diff_options) = self.diff_options
             && !buffer_row_range.is_empty()
-            && base_line_count == buffer_line_count
-            && diff_options.max_word_diff_line_count >= base_line_count
+            && !diff_base_byte_range.is_empty()
+            && diff_options.max_word_diff_line_count >= base_line_count.max(buffer_line_count)
+            && diff_base_byte_range.len() <= MAX_WORD_DIFF_BYTES
+            && self
+                .buffer
+                .text_summary_for_range::<usize, _>(buffer_range.clone())
+                <= MAX_WORD_DIFF_BYTES
         {
             let base_text: String = self
                 .diff_base_rope

@@ -2866,6 +2866,10 @@ impl EditorElement {
             return Arc::default();
         }
 
+        if gutter.snapshot.shows_diff_line_numbers() {
+            return self.layout_diff_line_numbers(gutter, active_rows, window, cx);
+        }
+
         let relative = self.editor.read(cx).relative_line_numbers(cx);
 
         let relative_line_numbers_enabled = relative.enabled();
@@ -2963,6 +2967,87 @@ impl EditorElement {
                 })
                 .segments
                 .push(segment);
+        }
+        Arc::new(line_numbers)
+    }
+
+    fn layout_diff_line_numbers(
+        &self,
+        gutter: &Gutter<'_>,
+        active_rows: &BTreeMap<DisplayRow, LineHighlightSpec>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Arc<HashMap<MultiBufferRow, LineNumberLayout>> {
+        let character_width = self
+            .shape_line_number("0".into(), Hsla::default(), window)
+            .width;
+        let numbers_right = gutter.hitbox.size.width - gutter.dimensions.right_padding;
+        let numbers_width = numbers_right - gutter.dimensions.left_padding;
+        let column_width = (numbers_width - character_width * crate::DIFF_LINE_NUMBER_SPACING) / 2.;
+        let new_number_right = numbers_right - character_width * 2.;
+        let old_number_right = new_number_right - column_width - character_width * 2.;
+        let scroll_top = gutter.scroll_position.y * ScrollPixelOffset::from(gutter.line_height);
+        let first_row_offset =
+            Pixels::from(scroll_top % ScrollPixelOffset::from(gutter.line_height));
+
+        let mut line_numbers: HashMap<MultiBufferRow, LineNumberLayout> = HashMap::default();
+        for (ix, diff_row) in diff_line_numbers(gutter.row_infos, gutter.snapshot)
+            .into_iter()
+            .enumerate()
+        {
+            let Some(diff_row) = diff_row else {
+                continue;
+            };
+            let display_row = DisplayRow(gutter.range.start.0 + ix as u32);
+            let spec = active_rows.get(&display_row);
+            let color = LineNumberStyle::new(
+                spec.is_some(),
+                spec.is_some_and(|spec| spec.breakpoint),
+                gutter
+                    .row_infos
+                    .get(ix)
+                    .and_then(|row_info| row_info.diff_status),
+            )
+            .color(cx.theme().colors());
+
+            let columns = [
+                (
+                    diff_row.old_number.map(|number| number.to_string()),
+                    old_number_right,
+                ),
+                (
+                    diff_row.new_number.map(|number| number.to_string()),
+                    new_number_right,
+                ),
+                (diff_row.sign.map(str::to_string), numbers_right),
+            ];
+            let buffer_row = DisplayPoint::new(display_row, 0)
+                .to_point(gutter.snapshot)
+                .row;
+            let layout = line_numbers
+                .entry(MultiBufferRow(buffer_row))
+                .or_insert_with(|| LineNumberLayout {
+                    segments: Default::default(),
+                });
+            for (text, right) in columns {
+                let Some(text) = text else {
+                    continue;
+                };
+                let shaped_line = self.shape_line_number(text.into(), color, window);
+                let origin = gutter.hitbox.origin
+                    + point(
+                        right - shaped_line.width,
+                        ix as f32 * gutter.line_height - first_row_offset,
+                    );
+                let hitbox = window.insert_hitbox(
+                    Bounds::new(origin, size(shaped_line.width, gutter.line_height)),
+                    HitboxBehavior::Normal,
+                );
+                layout.segments.push(LineNumberSegment {
+                    shaped_line,
+                    hitbox: Some(hitbox),
+                });
+            }
         }
         Arc::new(line_numbers)
     }
@@ -5337,7 +5422,8 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if layout.display_hunks.is_empty() {
+        if layout.display_hunks.is_empty() || layout.position_map.snapshot.shows_diff_line_numbers()
+        {
             return;
         }
 
@@ -6368,7 +6454,12 @@ impl EditorElement {
                         .background_spawn(async move {
                             let max_point = snapshot.display_snapshot.buffer_snapshot().max_point();
                             let mut marker_quads = Vec::new();
-                            if show_git_diff_markers {
+                            if show_git_diff_markers && snapshot.shows_diff_line_numbers() {
+                                marker_quads.extend(scrollbar_layout.marker_quads_for_ranges(
+                                    changed_line_ranges(&snapshot, theme.colors()),
+                                    Some(0),
+                                ));
+                            } else if show_git_diff_markers {
                                 let marker_row_ranges =
                                     snapshot.buffer_snapshot().diff_hunks().map(|hunk| {
                                         let start_display_row =
@@ -10249,6 +10340,115 @@ impl EditorLayout {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct DiffLineNumbers {
+    old_number: Option<u32>,
+    new_number: Option<u32>,
+    sign: Option<&'static str>,
+}
+
+fn diff_line_numbers(
+    row_infos: &[RowInfo],
+    snapshot: &EditorSnapshot,
+) -> Vec<Option<DiffLineNumbers>> {
+    let buffer_snapshot = snapshot.buffer_snapshot();
+    let base_row = |buffer_id: BufferId, buffer_row: u32| {
+        let diff = buffer_snapshot.diff_for_buffer_id(buffer_id)?;
+        let buffer = buffer_snapshot.buffer_for_id(buffer_id)?;
+        Some(
+            diff.buffer_point_to_base_text_point(Point::new(buffer_row, 0), buffer)
+                .row,
+        )
+    };
+
+    let mut previous_unchanged: Option<(BufferId, u32, u32)> = None;
+    row_infos
+        .iter()
+        .map(|row_info| {
+            let buffer_row = row_info.buffer_row?;
+            match row_info.diff_status.map(|status| status.kind) {
+                Some(DiffHunkStatusKind::Deleted) => {
+                    previous_unchanged = None;
+                    Some(DiffLineNumbers {
+                        old_number: Some(buffer_row + 1),
+                        new_number: None,
+                        sign: Some("-"),
+                    })
+                }
+                Some(DiffHunkStatusKind::Added | DiffHunkStatusKind::Modified) => {
+                    previous_unchanged = None;
+                    Some(DiffLineNumbers {
+                        old_number: None,
+                        new_number: Some(buffer_row + 1),
+                        sign: Some("+"),
+                    })
+                }
+                None => {
+                    let old_row = row_info.buffer_id.and_then(|buffer_id| {
+                        let old_row = match previous_unchanged {
+                            Some((previous_id, previous_row, previous_old_row))
+                                if previous_id == buffer_id && previous_row + 1 == buffer_row =>
+                            {
+                                previous_old_row + 1
+                            }
+                            _ => base_row(buffer_id, buffer_row)?,
+                        };
+                        previous_unchanged = Some((buffer_id, buffer_row, old_row));
+                        Some(old_row)
+                    });
+                    Some(DiffLineNumbers {
+                        old_number: old_row.map(|row| row + 1),
+                        new_number: Some(buffer_row + 1),
+                        sign: None,
+                    })
+                }
+            }
+        })
+        .collect()
+}
+
+fn changed_line_ranges(
+    snapshot: &EditorSnapshot,
+    colors: &theme::ThemeColors,
+) -> Vec<ColoredRange<DisplayRow>> {
+    let buffer_snapshot = snapshot.buffer_snapshot();
+    let mut ranges = Vec::new();
+    for hunk in buffer_snapshot.diff_hunks() {
+        let row_count = hunk.row_range.end.0.saturating_sub(hunk.row_range.start.0) as usize;
+        let chunks = buffer_snapshot
+            .row_infos(hunk.row_range.start)
+            .take(row_count)
+            .enumerate()
+            .filter_map(|(ix, row_info)| {
+                let is_deleted = row_info.diff_status?.is_deleted();
+                Some((hunk.row_range.start.0 + ix as u32, is_deleted))
+            })
+            .chunk_by(|(_, is_deleted)| *is_deleted);
+        for (is_deleted, rows) in &chunks {
+            let mut rows = rows.map(|(row, _)| row);
+            let Some(first_row) = rows.next() else {
+                continue;
+            };
+            let last_row = rows.last().unwrap_or(first_row);
+            let display_row = |row| {
+                MultiBufferPoint::new(row, 0)
+                    .to_display_point(&snapshot.display_snapshot)
+                    .row()
+            };
+            ranges.push(ColoredRange {
+                start: display_row(first_row),
+                end: display_row(last_row),
+                color: if is_deleted {
+                    colors.version_control_deleted
+                } else {
+                    colors.version_control_added
+                },
+            });
+        }
+    }
+    ranges
+}
+
 #[derive(Debug)]
 struct LineNumberSegment {
     shaped_line: ShapedLine,
@@ -12610,6 +12810,54 @@ mod tests {
             narrow_label_origin.x < wide_label_origin.x,
             "expected inline label to recompute its horizontal position for the wrapped row"
         );
+    }
+
+    #[gpui::test]
+    async fn test_diff_line_numbers_cover_both_sides(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = crate::test::editor_test_context::EditorTestContext::new(cx).await;
+        cx.set_state("ˇone\nTWO\nTWO again\nthree\nfour\n");
+        cx.set_head_text("one\ntwo\nthree\ngone\nfour\n");
+        cx.run_until_parked();
+        cx.update_editor(|editor, window, cx| {
+            editor.set_show_diff_line_numbers(true, cx);
+            editor.expand_all_diff_hunks(&Default::default(), window, cx);
+        });
+        cx.run_until_parked();
+
+        let snapshot = cx.update_editor(|editor, window, cx| editor.snapshot(window, cx));
+        let row_infos = snapshot.row_infos(DisplayRow(0)).collect::<Vec<_>>();
+        let rows = |row_infos: &[RowInfo]| {
+            diff_line_numbers(row_infos, &snapshot)
+                .into_iter()
+                .flatten()
+                .map(|row| {
+                    let number = |number: Option<u32>| number.map_or("_".into(), |n| n.to_string());
+                    format!(
+                        "{} {} {}",
+                        number(row.old_number),
+                        number(row.new_number),
+                        row.sign.unwrap_or(" ")
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            "1 1  ", "2 _ -", "_ 2 +", "_ 3 +", "3 4  ", "4 _ -", "5 5  ", "6 6  ",
+        ];
+        assert_eq!(rows(&row_infos), expected);
+        assert_eq!(rows(&row_infos[4..]), expected[4..]);
+
+        cx.update_editor(|_, _, cx| {
+            let markers = changed_line_ranges(&snapshot, cx.theme().colors())
+                .into_iter()
+                .map(|range| {
+                    let is_deleted = range.color == cx.theme().colors().version_control_deleted;
+                    (range.start.0, range.end.0, is_deleted)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(markers, [(1, 1, true), (2, 3, false), (5, 5, true)]);
+        });
     }
 
     #[gpui::test]

@@ -6132,8 +6132,8 @@ async fn test_word_diff_modified_lines_with_deletion_between(cx: &mut TestAppCon
 
     assert_eq!(
         word_diffs,
-        Vec::<String>::new(),
-        "modified lines with a deleted line between should not produce word diffs"
+        vec!["bbb\ndeleted line", "ddd", "BBB", "DDD"],
+        "modified lines with a deleted line between should still produce word diffs"
     );
 }
 

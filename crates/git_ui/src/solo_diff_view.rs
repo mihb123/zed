@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result};
 use buffer_diff::{BufferDiffEvent, DiffHunkSecondaryStatus};
 use editor::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
-    EditorSettings, HiddenDiffHunkRenderer, SplittableEditor, ToggleSplitDiff,
+    EditorSettings, HiddenUnstagedDiffHunkRenderer, SplittableEditor, ToggleSplitDiff,
     actions::{GoToHunk, GoToPreviousHunk},
     file_status_label_color,
 };
@@ -359,12 +359,13 @@ impl SoloDiffView {
                 }
                 DiffSource::WorkingCopy(DiffTarget::Staged) => Arc::new(StagedDiffHunkRenderer),
                 DiffSource::WorkingCopy(DiffTarget::Unstaged) => Arc::new(UnstagedDiffHunkRenderer),
-                DiffSource::Commit(_) => Arc::new(HiddenDiffHunkRenderer),
+                DiffSource::Commit(_) => Arc::new(HiddenUnstagedDiffHunkRenderer),
             };
             editor.set_diff_hunk_renderer(Some(hunk_renderer), cx);
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_read_only(is_staged || is_commit);
                 editor.set_should_serialize(false, cx);
+                editor.set_show_diff_line_numbers(true, cx);
                 editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
                 let snapshot = editor.snapshot(window, cx);
                 editor.go_to_hunk_before_or_after_position(

@@ -375,6 +375,12 @@ impl Editor {
         cx.notify();
     }
 
+    pub fn set_show_diff_line_numbers(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.show_diff_line_numbers = show;
+        self.scrollbar_marker_state.dirty = true;
+        cx.notify();
+    }
+
     pub fn set_delegate_open_excerpts(&mut self, delegate: bool) {
         self.delegate_open_excerpts = delegate;
     }
