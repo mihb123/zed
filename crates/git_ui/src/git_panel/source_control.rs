@@ -1,9 +1,11 @@
 use super::graph_model::{
-    GraphCommit, GraphRefs, GraphRow, LaneColor, NodeId, RowKind, build_rows, merge_base,
+    GraphCommit, GraphRefs, GraphRow, LaneColor, NodeId, RowKind, Swimlane, build_rows, merge_base,
     reachable_from_refs,
 };
 use super::*;
+use crate::solo_diff_view::{CommitFileRevision, existing_project_path};
 use editor::items::TabDecoration;
+use git::repository::CommitFileStatus;
 use git::status::{DiffTreeType, StatusCode, TreeDiffStatus};
 use gpui::{
     Bounds, DragMoveEvent, EntityId, FontWeight, Global, Hsla, PathBuilder, canvas, fill, img,
@@ -422,8 +424,53 @@ fn ref_badges(commit: &InitialGraphCommitData, input: &GraphInput) -> Vec<RefBad
     badges.into_iter().map(|(_, badge)| badge).collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChangedFile {
+    repo_path: RepoPath,
+    status: CommitFileStatus,
+}
+
+enum CommitFiles {
+    Loading { _task: Task<()> },
+    Loaded(Vec<ChangedFile>),
+    Unavailable(SharedString),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphItem {
+    Row(usize),
+    File { row: usize, file: usize },
+    Notice { row: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GraphSelection {
+    Row(NodeId<Oid>),
+    File(Oid, RepoPath),
+}
+
+fn graph_items(rows: &[CommitRow], expanded_commits: &HashMap<Oid, CommitFiles>) -> Vec<GraphItem> {
+    let mut items = Vec::with_capacity(rows.len());
+    for (row, commit_row) in rows.iter().enumerate() {
+        items.push(GraphItem::Row(row));
+        let NodeId::Commit(sha) = commit_row.graph.id else {
+            continue;
+        };
+        match expanded_commits.get(&sha) {
+            Some(CommitFiles::Loaded(files)) if !files.is_empty() => {
+                items.extend((0..files.len()).map(|file| GraphItem::File { row, file }));
+            }
+            Some(_) => items.push(GraphItem::Notice { row }),
+            None => {}
+        }
+    }
+    items
+}
+
 pub(super) struct SourceControlState {
     rows: Rc<[CommitRow]>,
+    graph_items: Vec<GraphItem>,
+    expanded_commits: HashMap<Oid, CommitFiles>,
     graph_key: Option<GraphKey>,
     graph_error: Option<SharedString>,
     graph_task: Task<()>,
@@ -437,9 +484,9 @@ pub(super) struct SourceControlState {
     graph_collapsed: bool,
     graph_height: Pixels,
     graph_scroll_handle: UniformListScrollHandle,
-    selected_commit: Option<usize>,
+    graph_selection: Option<GraphSelection>,
     hovered_entry: Option<usize>,
-    hovered_commit: Option<usize>,
+    hovered_graph_item: Option<usize>,
     selection_visible: bool,
     repository_observation: Option<(RepositoryId, Subscription)>,
 }
@@ -448,6 +495,8 @@ impl Default for SourceControlState {
     fn default() -> Self {
         Self {
             rows: Rc::from([]),
+            graph_items: Vec::new(),
+            expanded_commits: HashMap::default(),
             graph_key: None,
             graph_error: None,
             graph_task: Task::ready(()),
@@ -461,11 +510,38 @@ impl Default for SourceControlState {
             graph_collapsed: false,
             graph_height: DEFAULT_GRAPH_HEIGHT,
             graph_scroll_handle: UniformListScrollHandle::new(),
-            selected_commit: None,
+            graph_selection: None,
             hovered_entry: None,
-            hovered_commit: None,
+            hovered_graph_item: None,
             selection_visible: false,
             repository_observation: None,
+        }
+    }
+}
+
+impl SourceControlState {
+    fn set_rows(&mut self, rows: Rc<[CommitRow]>) {
+        self.rows = rows;
+        self.rebuild_graph_items();
+    }
+
+    fn clear_graph(&mut self) {
+        self.expanded_commits.clear();
+        self.graph_selection = None;
+        self.set_rows(Rc::from([]));
+    }
+
+    fn rebuild_graph_items(&mut self) {
+        self.graph_items = graph_items(&self.rows, &self.expanded_commits);
+    }
+
+    fn commit_file(&self, row: usize, file: usize) -> Option<(Oid, &ChangedFile)> {
+        let NodeId::Commit(sha) = self.rows.get(row)?.graph.id else {
+            return None;
+        };
+        match self.expanded_commits.get(&sha)? {
+            CommitFiles::Loaded(files) => Some((sha, files.get(file)?)),
+            CommitFiles::Loading { .. } | CommitFiles::Unavailable(_) => None,
         }
     }
 }
@@ -563,6 +639,80 @@ fn status_letter(status: FileStatus, section: Option<Section>, palette: Palette)
     }
 }
 
+fn commit_file_status(status: CommitFileStatus, palette: Palette) -> (char, Hsla) {
+    match status {
+        CommitFileStatus::Added => ('A', palette.added),
+        CommitFileStatus::Modified => ('M', palette.modified),
+        CommitFileStatus::Deleted => ('D', palette.deleted),
+    }
+}
+
+fn file_label(
+    repo_path: &RepoPath,
+    show_directory: bool,
+    is_deleted: bool,
+    path_style: PathStyle,
+    palette: Palette,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let display_name = repo_path
+        .file_name()
+        .map(|name| name.to_owned())
+        .unwrap_or_else(|| repo_path.display(path_style).to_string());
+    let parent_directory = repo_path
+        .parent()
+        .map(|parent| parent.display(path_style).to_string())
+        .filter(|parent| show_directory && !parent.is_empty());
+    let icon = file_symbols::icon_path(&display_name, cx);
+
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(6.))
+        .child(
+            div()
+                .size(px(16.))
+                .flex_none()
+                .children(icon.map(|path| img(path).size(px(16.)))),
+        )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .gap(px(5.5))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w_full()
+                        .truncate()
+                        .when(is_deleted, |this| this.line_through())
+                        .child(display_name),
+                )
+                .when_some(parent_directory, |this, parent| {
+                    this.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(DESCRIPTION_FONT_SIZE)
+                            .text_color(palette.text.opacity(0.7))
+                            .child(parent),
+                    )
+                }),
+        )
+}
+
+fn status_text(label: String, color: Hsla) -> impl IntoElement {
+    div()
+        .flex_none()
+        .mr(px(3.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(DESCRIPTION_FONT_SIZE)
+        .text_color(color.opacity(0.75))
+        .child(label)
+}
+
 fn paint_disc(center: Point<Pixels>, radius: f32, color: Hsla, window: &mut Window) {
     let bounds = Bounds {
         origin: center - point(px(radius), px(radius)),
@@ -615,17 +765,52 @@ fn dashed_circle(center: Point<Pixels>, radius: f32) -> PathBuilder {
 }
 
 fn paint_vertical_lane(top: Point<Pixels>, height: f32, color: Hsla, window: &mut Window) {
+    paint_vertical_line(top, 1., height, color, window);
+}
+
+fn paint_vertical_line(
+    top: Point<Pixels>,
+    width: f32,
+    height: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
     let centers_on_whole_pixels = window.scale_factor() % 2. == 0.;
-    let (width, color) = if centers_on_whole_pixels {
-        (1., color)
-    } else {
-        (2., color.opacity(0.5))
+    let mut paint = |width: f32, color: Hsla| {
+        let bounds = Bounds {
+            origin: top - point(px(width / 2.), px(0.)),
+            size: size(px(width), px(height)),
+        };
+        window.paint_quad(fill(bounds, color));
     };
-    let bounds = Bounds {
-        origin: top - point(px(width / 2.), px(0.)),
-        size: size(px(width), px(height)),
-    };
-    window.paint_quad(fill(bounds, color));
+    if centers_on_whole_pixels {
+        paint(width, color);
+        return;
+    }
+    paint(width + 1., color.opacity(0.5));
+    if width > 1. {
+        paint(width - 1., color);
+    }
+}
+
+fn paint_commit_file_lanes(
+    lanes: &[Swimlane<Oid>],
+    commit_lane: usize,
+    bounds: Bounds<Pixels>,
+    palette: Palette,
+    window: &mut Window,
+) {
+    for (index, lane) in lanes.iter().enumerate() {
+        let top = bounds.origin + point(px(LANE_WIDTH * (index as f32 + 1.)), px(0.));
+        let width = if index == commit_lane { 3. } else { 1. };
+        paint_vertical_line(
+            top,
+            width,
+            f32::from(ROW_HEIGHT),
+            palette.lane(lane.color),
+            window,
+        );
+    }
 }
 
 fn paint_graph_row(
@@ -787,7 +972,7 @@ impl GitPanel {
             return;
         }
         let Some(repository) = self.active_repository.clone() else {
-            self.source_control.rows = Rc::from([]);
+            self.source_control.clear_graph();
             self.source_control.graph_key = None;
             self.set_incoming_changes(HashMap::default(), cx);
             self.source_control.incoming_key = None;
@@ -857,8 +1042,7 @@ impl GitPanel {
             .as_ref()
             .is_some_and(|previous| previous.repository_id != repository_id)
         {
-            self.source_control.rows = Rc::from([]);
-            self.source_control.selected_commit = None;
+            self.source_control.clear_graph();
             self.set_incoming_changes(HashMap::default(), cx);
             self.source_control.incoming_key = None;
         }
@@ -880,7 +1064,7 @@ impl GitPanel {
         self.source_control.graph_task = cx.spawn(async move |this, cx| {
             let output = cx.background_spawn(async move { build_graph(input) }).await;
             this.update(cx, |this, cx| {
-                this.source_control.rows = output.rows.into();
+                this.source_control.set_rows(output.rows.into());
                 let incoming = output
                     .has_incoming
                     .then(|| upstream_name.zip(output.remote))
@@ -1329,29 +1513,144 @@ impl GitPanel {
     }
 
     fn reveal_current_commit(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self
-            .source_control
+        let state = &self.source_control;
+        let Some((head_index, head_row)) = state
             .rows
             .iter()
-            .position(|row| row.graph.kind == RowKind::Head)
+            .enumerate()
+            .find(|(_, row)| row.graph.kind == RowKind::Head)
         else {
             return;
         };
-        self.source_control.selected_commit = Some(index);
+        let head_id = head_row.graph.id;
+        let Some(index) = state
+            .graph_items
+            .iter()
+            .position(|item| *item == GraphItem::Row(head_index))
+        else {
+            return;
+        };
+        self.source_control.graph_selection = Some(GraphSelection::Row(head_id));
         self.source_control
             .graph_scroll_handle
             .scroll_to_item(index, ScrollStrategy::Center);
         cx.notify();
     }
 
-    fn open_graph_commit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.source_control.selected_commit = Some(index);
+    #[cfg(test)]
+    pub(super) fn graph_item_labels(&self) -> Vec<String> {
+        let state = &self.source_control;
+        state
+            .graph_items
+            .iter()
+            .map(|item| match *item {
+                GraphItem::Row(row) => match state.rows[row].graph.id {
+                    NodeId::Commit(sha) => sha.display_short(),
+                    id => format!("{id:?}"),
+                },
+                GraphItem::File { row, file } => {
+                    let (_, file) = state
+                        .commit_file(row, file)
+                        .expect("file item should resolve to a changed file");
+                    format!("{:?} {}", file.status, file.repo_path.as_unix_str())
+                }
+                GraphItem::Notice { .. } => "notice".to_string(),
+            })
+            .collect()
+    }
+
+    pub(super) fn toggle_graph_commit(&mut self, id: NodeId<Oid>, cx: &mut Context<Self>) {
+        self.source_control.graph_selection = Some(GraphSelection::Row(id));
         cx.notify();
-        let Some(repository) = self.active_repository.as_ref() else {
+        let NodeId::Commit(sha) = id else {
             return;
         };
-        let Some(NodeId::Commit(sha)) = self.source_control.rows.get(index).map(|row| row.graph.id)
-        else {
+        if self.source_control.expanded_commits.remove(&sha).is_none() {
+            let Some(repository) = self.active_repository.as_ref() else {
+                return;
+            };
+            let commit_diff = repository
+                .read(cx)
+                .load_commit_diff(sha.to_string(), false, cx);
+            let task = cx.spawn(async move |this, cx| {
+                let files = match commit_diff.await {
+                    Ok(commit_diff) if commit_diff.is_shallow_boundary => CommitFiles::Unavailable(
+                        "Parent commit is missing from this shallow clone".into(),
+                    ),
+                    Ok(commit_diff) => {
+                        let mut files: Vec<_> = commit_diff
+                            .files
+                            .into_iter()
+                            .map(|file| ChangedFile {
+                                status: file.status(),
+                                repo_path: file.path,
+                            })
+                            .collect();
+                        files.sort_by(|left, right| {
+                            compare_paths(&left.repo_path, &right.repo_path)
+                        });
+                        CommitFiles::Loaded(files)
+                    }
+                    Err(error) => {
+                        log::error!("failed to load the files changed in {sha}: {error:#}");
+                        CommitFiles::Unavailable(format!("Failed to load files: {error}").into())
+                    }
+                };
+                this.update(cx, |this, cx| {
+                    this.source_control.expanded_commits.insert(sha, files);
+                    this.source_control.rebuild_graph_items();
+                    cx.notify();
+                })
+                .ok();
+            });
+            self.source_control
+                .expanded_commits
+                .insert(sha, CommitFiles::Loading { _task: task });
+        }
+        self.source_control.rebuild_graph_items();
+    }
+
+    pub(super) fn open_graph_file(
+        &mut self,
+        row: usize,
+        file: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.active_repository.clone() else {
+            return;
+        };
+        let Some((sha, changed_file)) = self.source_control.commit_file(row, file) else {
+            return;
+        };
+        let ChangedFile { repo_path, status } = changed_file.clone();
+        let parent = self.source_control.rows.get(row).and_then(|row| {
+            row.graph.parents.first().and_then(|parent| match parent {
+                NodeId::Commit(parent) => Some(*parent),
+                NodeId::Incoming | NodeId::Outgoing => None,
+            })
+        });
+        self.source_control.graph_selection = Some(GraphSelection::File(sha, repo_path.clone()));
+        cx.notify();
+        SoloDiffView::open_commit_file(
+            CommitFileRevision {
+                sha,
+                parent,
+                status,
+            },
+            repo_path,
+            repository,
+            self.workspace.clone(),
+            window,
+            cx,
+        )
+        .detach_and_notify_err(self.workspace.clone(), window, cx);
+    }
+
+    fn open_graph_commit(&mut self, sha: Oid, window: &mut Window, cx: &mut Context<Self>) {
+        self.source_control.graph_selection = Some(GraphSelection::Row(NodeId::Commit(sha)));
+        cx.notify();
+        let Some(repository) = self.active_repository.as_ref() else {
             return;
         };
         CommitView::open(
@@ -1394,7 +1693,7 @@ impl GitPanel {
             window,
             cx,
         );
-        self.source_control.selected_commit = Some(index);
+        self.source_control.graph_selection = Some(GraphSelection::Row(NodeId::Commit(sha)));
         self.set_context_menu(menu, position, None, window, cx);
     }
 
@@ -1895,10 +2194,6 @@ impl GitPanel {
         let path_style = self.project.read(cx).path_style(cx);
         let tree_view = GitPanelSettings::get_global(cx).tree_view;
         let section = self.section_for_entry_index(ix);
-        let display_name = entry.display_name(path_style);
-        let parent_directory = entry
-            .parent_dir(path_style)
-            .filter(|parent| !tree_view && !parent.is_empty());
         let (letter, color) = status_letter(entry.status, section, palette);
         let incoming = self.source_control.incoming_changes.get(&entry.repo_path);
         let status_label = status_label(letter, incoming.copied());
@@ -1907,7 +2202,6 @@ impl GitPanel {
         let is_focused = self.focus_handle.is_focused(window);
         let is_staged_row = section == Some(Section::Staged);
         let show_actions = self.source_control.hovered_entry == Some(ix);
-        let icon = file_symbols::icon_path(&display_name, cx);
         let tooltip = entry.repo_path.display(path_style).to_string();
 
         h_flex()
@@ -1928,38 +2222,14 @@ impl GitPanel {
                 }
             })
             .on_hover(self.entry_hover_listener(ix, cx))
-            .child(
-                div()
-                    .size(px(16.))
-                    .flex_none()
-                    .children(icon.map(|path| img(path).size(px(16.)))),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap(px(5.5))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w_full()
-                            .truncate()
-                            .when(entry.status.is_deleted(), |this| this.line_through())
-                            .child(display_name),
-                    )
-                    .when_some(parent_directory, |this, parent| {
-                        this.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(DESCRIPTION_FONT_SIZE)
-                                .text_color(palette.text.opacity(0.7))
-                                .child(parent),
-                        )
-                    }),
-            )
+            .child(file_label(
+                &entry.repo_path,
+                !tree_view,
+                entry.status.is_deleted(),
+                path_style,
+                palette,
+                cx,
+            ))
             .when(show_actions, |this| {
                 this.child(self.render_entry_actions(
                     ix,
@@ -1970,15 +2240,7 @@ impl GitPanel {
                     cx,
                 ))
             })
-            .child(
-                div()
-                    .flex_none()
-                    .mr(px(3.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(DESCRIPTION_FONT_SIZE)
-                    .text_color(color.opacity(0.75))
-                    .child(status_label),
-            )
+            .child(status_text(status_label, color))
             .when(self.context_menu.is_none(), |this| {
                 this.tooltip(Tooltip::text(tooltip))
             })
@@ -2214,7 +2476,7 @@ impl GitPanel {
     }
 
     fn render_graph_pane(&self, palette: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let row_count = self.source_control.rows.len();
+        let row_count = self.source_control.graph_items.len();
         let message = if self.active_repository.is_none() {
             Some("No repository found".into())
         } else if let Some(error) = self.source_control.graph_error.clone() {
@@ -2264,7 +2526,7 @@ impl GitPanel {
                         cx.processor(move |this, range: Range<usize>, window, cx| {
                             range
                                 .filter_map(|index| {
-                                    this.render_graph_row(index, palette, window, cx)
+                                    this.render_graph_item(index, palette, window, cx)
                                 })
                                 .collect()
                         }),
@@ -2275,25 +2537,203 @@ impl GitPanel {
             })
     }
 
-    fn render_graph_row(
+    fn render_graph_item(
         &self,
         index: usize,
         palette: Palette,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let row = self.source_control.rows.get(index)?.clone();
-        let is_head = row.graph.kind == RowKind::Head;
-        let is_hovered = self.source_control.hovered_commit == Some(index);
-        let is_selected = self.source_control.selected_commit == Some(index);
-        let background = if is_selected && self.focus_handle.is_focused(window) {
+        match *self.source_control.graph_items.get(index)? {
+            GraphItem::Row(row) => self.render_graph_row(index, row, palette, window, cx),
+            GraphItem::File { row, file } => {
+                self.render_graph_file(index, row, file, palette, window, cx)
+            }
+            GraphItem::Notice { row } => self.render_graph_notice(row, palette),
+        }
+    }
+
+    fn graph_item_background(
+        &self,
+        index: usize,
+        is_selected: bool,
+        palette: Palette,
+        window: &Window,
+    ) -> Hsla {
+        if is_selected && self.focus_handle.is_focused(window) {
             palette.row_selected_focused
         } else if is_selected {
             palette.row_selected
-        } else if is_hovered {
+        } else if self.source_control.hovered_graph_item == Some(index) {
             palette.row_hover
         } else {
             palette.background
+        }
+    }
+
+    fn graph_hover_listener(
+        &self,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl Fn(&bool, &mut Window, &mut App) + 'static + use<> {
+        let git_panel = cx.weak_entity();
+        move |hovered, _, cx| {
+            git_panel
+                .update(cx, |this, cx| {
+                    if *hovered {
+                        this.source_control.hovered_graph_item = Some(index);
+                    } else if this.source_control.hovered_graph_item == Some(index) {
+                        this.source_control.hovered_graph_item = None;
+                    }
+                    cx.notify();
+                })
+                .ok();
+        }
+    }
+
+    fn render_commit_file_lanes(
+        &self,
+        row: usize,
+        palette: Palette,
+    ) -> Option<impl IntoElement + use<>> {
+        let graph = &self.source_control.rows.get(row)?.graph;
+        let lanes = graph.output.clone();
+        let commit_lane = graph.circle_index();
+        let width = LANE_WIDTH * (lanes.len().max(1) as f32 + 1.);
+        Some(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    paint_commit_file_lanes(&lanes, commit_lane, bounds, palette, window);
+                },
+            )
+            .w(px(width))
+            .h(ROW_HEIGHT)
+            .flex_none(),
+        )
+    }
+
+    fn render_graph_notice(&self, row: usize, palette: Palette) -> Option<AnyElement> {
+        let NodeId::Commit(sha) = self.source_control.rows.get(row)?.graph.id else {
+            return None;
+        };
+        let message = match self.source_control.expanded_commits.get(&sha)? {
+            CommitFiles::Loading { .. } => "Loading…".into(),
+            CommitFiles::Loaded(_) => "No files changed".into(),
+            CommitFiles::Unavailable(message) => message.clone(),
+        };
+        Some(
+            h_flex()
+                .h(ROW_HEIGHT)
+                .w_full()
+                .pr(px(11.))
+                .children(self.render_commit_file_lanes(row, palette))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette.text.opacity(0.7))
+                        .child(message),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_graph_file(
+        &self,
+        index: usize,
+        row: usize,
+        file: usize,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (sha, ChangedFile { repo_path, status }) =
+            self.source_control.commit_file(row, file)?;
+        let is_selected = matches!(
+            &self.source_control.graph_selection,
+            Some(GraphSelection::File(selected_sha, selected_path))
+                if *selected_sha == sha && selected_path == repo_path
+        );
+        let background = self.graph_item_background(index, is_selected, palette, window);
+        let project = self.project.read(cx);
+        let path_style = project.path_style(cx);
+        let project_path = (self.source_control.hovered_graph_item == Some(index))
+            .then(|| {
+                let repository = self.active_repository.as_ref()?.read(cx);
+                existing_project_path(repository, project, repo_path, cx)
+            })
+            .flatten();
+        let (letter, color) = commit_file_status(*status, palette);
+        let is_deleted = *status == CommitFileStatus::Deleted;
+        let tooltip = repo_path.display(path_style).to_string();
+
+        Some(
+            h_flex()
+                .id(("source-control-commit-file", index))
+                .h(ROW_HEIGHT)
+                .w_full()
+                .pr(px(11.))
+                .cursor_pointer()
+                .bg(background)
+                .on_hover(self.graph_hover_listener(index, cx))
+                .children(self.render_commit_file_lanes(row, palette))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .child(file_label(
+                            repo_path, true, is_deleted, path_style, palette, cx,
+                        ))
+                        .when_some(project_path, |this, project_path| {
+                            this.child(
+                                row_action(
+                                    ("open-commit-file", index),
+                                    "go-to-file",
+                                    "Open File",
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_project_path(project_path.clone(), window, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(status_text(letter.to_string(), color)),
+                )
+                .when(self.context_menu.is_none(), |this| {
+                    this.tooltip(Tooltip::text(tooltip))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.open_graph_file(row, file, window, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn render_graph_row(
+        &self,
+        index: usize,
+        row_index: usize,
+        palette: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let row = self.source_control.rows.get(row_index)?.clone();
+        let id = row.graph.id;
+        let is_head = row.graph.kind == RowKind::Head;
+        let is_hovered = self.source_control.hovered_graph_item == Some(index);
+        let is_selected =
+            self.source_control.graph_selection == Some(GraphSelection::Row(row.graph.id));
+        let background = self.graph_item_background(index, is_selected, palette, window);
+        let hovered_commit = match id {
+            NodeId::Commit(sha) if is_hovered => Some(sha),
+            _ => None,
         };
 
         let (subject, description, tooltip) = match row.graph.id {
@@ -2372,14 +2812,7 @@ impl GitPanel {
                 .pr(px(12.))
                 .cursor_pointer()
                 .bg(background)
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.source_control.hovered_commit = Some(index);
-                    } else if this.source_control.hovered_commit == Some(index) {
-                        this.source_control.hovered_commit = None;
-                    }
-                    cx.notify();
-                }))
+                .on_hover(self.graph_hover_listener(index, cx))
                 .child(
                     canvas(
                         |_, _, _| (),
@@ -2417,17 +2850,34 @@ impl GitPanel {
                 .when(!badges.is_empty(), |this| {
                     this.child(render_ref_badges(badges, palette))
                 })
+                .when_some(hovered_commit, |this, sha| {
+                    this.child(
+                        row_action(
+                            ("open-commit-changes", index),
+                            "diff-multiple",
+                            "Open Changes",
+                            palette,
+                        )
+                        .ml(px(4.))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_graph_commit(sha, window, cx);
+                            },
+                        )),
+                    )
+                })
                 .when(!tooltip.is_empty() && self.context_menu.is_none(), |this| {
                     this.tooltip(Tooltip::text(tooltip))
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_handle.focus(window, cx);
-                    this.open_graph_commit(index, window, cx);
+                    this.toggle_graph_commit(id, cx);
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        this.deploy_graph_commit_menu(event.position, index, window, cx);
+                        this.deploy_graph_commit_menu(event.position, row_index, window, cx);
                         cx.stop_propagation();
                     }),
                 )
@@ -2551,6 +3001,45 @@ mod tests {
             .collect();
         assert!(names.contains(&"origin/other".to_string()));
         assert!(names.contains(&"v1".to_string()));
+    }
+
+    #[test]
+    fn expanded_commits_insert_their_files_below_the_commit() {
+        let rows = build_graph(input(false)).rows;
+        let changed_file = |path| ChangedFile {
+            repo_path: RepoPath::new(path).expect("test path should be valid"),
+            status: CommitFileStatus::Modified,
+        };
+        let expanded_commits = HashMap::from_iter([
+            (
+                oid(8),
+                CommitFiles::Loaded(vec![changed_file("a.rs"), changed_file("b.rs")]),
+            ),
+            (oid(7), CommitFiles::Loaded(Vec::new())),
+            (
+                oid(6),
+                CommitFiles::Loading {
+                    _task: Task::ready(()),
+                },
+            ),
+            (oid(200), CommitFiles::Loaded(vec![changed_file("c.rs")])),
+        ]);
+
+        assert_eq!(
+            graph_items(&rows, &expanded_commits),
+            vec![
+                GraphItem::Row(0),
+                GraphItem::File { row: 0, file: 0 },
+                GraphItem::File { row: 0, file: 1 },
+                GraphItem::Row(1),
+                GraphItem::Notice { row: 1 },
+                GraphItem::Row(2),
+                GraphItem::Notice { row: 2 },
+                GraphItem::Row(3),
+                GraphItem::Row(4),
+            ]
+        );
+        assert_eq!(graph_items(&rows, &HashMap::default()).len(), rows.len());
     }
 
     #[test]

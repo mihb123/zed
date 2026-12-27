@@ -57,6 +57,13 @@ pub enum FakeCommitDataEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct FakeCommitFile {
+    pub path: RepoPath,
+    pub old_text: Option<String>,
+    pub new_text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FakeGitRepositoryState {
     pub commit_history: Vec<FakeCommitSnapshot>,
     pub event_emitter: async_channel::Sender<PathBuf>,
@@ -80,6 +87,7 @@ pub struct FakeGitRepositoryState {
     pub refs: HashMap<String, String>,
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
     pub commit_data: HashMap<Oid, FakeCommitDataEntry>,
+    pub commit_files: HashMap<Oid, Vec<FakeCommitFile>>,
     pub stash_entries: GitStash,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
@@ -108,6 +116,7 @@ impl FakeGitRepositoryState {
             remotes: HashMap::default(),
             graph_commits: Vec::new(),
             commit_data: Default::default(),
+            commit_files: Default::default(),
             commit_history: Vec::new(),
             stash_entries: Default::default(),
             commit_template: None,
@@ -286,17 +295,29 @@ impl GitRepository for FakeGitRepository {
 
     fn load_commit(
         &self,
-        _commit: String,
+        commit: String,
         _ignore_shallow_boundary: bool,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::CommitDiff>> {
-        async {
+        self.with_state_async(false, move |state| {
+            let files = commit
+                .parse::<Oid>()
+                .ok()
+                .and_then(|sha| state.commit_files.get(&sha))
+                .into_iter()
+                .flatten()
+                .map(|file| git::repository::CommitFile {
+                    path: file.path.clone(),
+                    old_content: file.old_text.clone().map(String::into_bytes),
+                    new_content: file.new_text.clone().map(String::into_bytes),
+                    is_binary: false,
+                })
+                .collect();
             Ok(git::repository::CommitDiff {
-                files: Vec::new(),
+                files,
                 is_shallow_boundary: false,
             })
-        }
-        .boxed()
+        })
     }
 
     fn set_index_text(

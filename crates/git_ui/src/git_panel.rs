@@ -2708,14 +2708,23 @@ impl GitPanel {
             .collect::<Vec<_>>();
 
         for project_path in project_paths {
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace
-                        .open_path_preview(project_path, None, false, false, true, window, cx)
-                        .detach_and_notify_err(self.workspace.clone(), window, cx);
-                })
-                .log_err();
+            self.open_project_path(project_path, window, cx);
         }
+    }
+
+    fn open_project_path(
+        &self,
+        project_path: ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .open_path_preview(project_path, None, false, false, true, window, cx)
+                    .detach_and_notify_err(self.workspace.clone(), window, cx);
+            })
+            .log_err();
     }
 
     fn view_file_history(
@@ -12319,6 +12328,152 @@ mod tests {
                 tab_decoration(&project, &project_path, cx).expect("changed file has a suffix");
             assert_eq!(decoration.suffix, "↓M, M");
         });
+    }
+
+    #[gpui::test]
+    async fn test_source_control_graph_opens_files_changed_in_a_commit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "src": { "kept.rs": "one\ntwo\nworktree\n" },
+            }),
+        )
+        .await;
+        let git_dir = Path::new(path!("/project/.git"));
+        let sha = Oid::from_bytes(&[0x6f; 20]).unwrap();
+        let parent = Oid::from_bytes(&[0x2b; 20]).unwrap();
+        fs.set_head_and_index_for_repo(git_dir, &[("src/kept.rs", "one\ntwo\n".into())]);
+        fs.with_git_state(git_dir, true, |state| {
+            state.refs.insert("HEAD".into(), sha.to_string());
+            state.graph_commits = vec![
+                Arc::new(InitialGraphCommitData {
+                    sha,
+                    parents: SmallVec::from_iter([parent]),
+                    ref_names: vec!["HEAD -> main".into()],
+                }),
+                Arc::new(InitialGraphCommitData {
+                    sha: parent,
+                    parents: SmallVec::new(),
+                    ref_names: Vec::new(),
+                }),
+            ];
+            state.commit_files.insert(
+                sha,
+                vec![
+                    fs::FakeCommitFile {
+                        path: repo_path("src/kept.rs"),
+                        old_text: Some("one\n".into()),
+                        new_text: Some("one\ntwo\n".into()),
+                    },
+                    fs::FakeCommitFile {
+                        path: repo_path("removed.rs"),
+                        old_text: Some("gone\n".into()),
+                        new_text: None,
+                    },
+                ],
+            );
+        })
+        .unwrap();
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.update(|_window, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().layout =
+                        Some(settings::GitPanelLayout::SourceControl);
+                    settings.editor.diff_view_style = Some(settings::DiffViewStyle::Unified);
+                })
+            });
+        });
+        cx.run_until_parked();
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panel = GitPanel::new(workspace, window, cx);
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+            panel
+        });
+        await_git_panel_entries(&panel, &mut cx).await;
+        cx.run_until_parked();
+
+        let labels =
+            |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.graph_item_labels());
+        assert_eq!(labels(&mut cx), ["6f6f6f6", "2b2b2b2"]);
+
+        let commit = graph_model::NodeId::Commit(sha);
+        panel.update(&mut cx, |panel, cx| panel.toggle_graph_commit(commit, cx));
+        assert_eq!(labels(&mut cx), ["6f6f6f6", "notice", "2b2b2b2"]);
+        cx.run_until_parked();
+        assert_eq!(
+            labels(&mut cx),
+            [
+                "6f6f6f6",
+                "Deleted removed.rs",
+                "Modified src/kept.rs",
+                "2b2b2b2"
+            ]
+        );
+
+        let open_file = |file: usize, cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.open_graph_file(0, file, window, cx)
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                let solo_diff = workspace
+                    .active_item_as::<SoloDiffView>(cx)
+                    .expect("SoloDiffView should be active");
+                let editor = solo_diff
+                    .act_as_type(TypeId::of::<Editor>(), cx)
+                    .and_then(|entity| entity.downcast::<Editor>().ok())
+                    .expect("SoloDiffView should expose its editor");
+                assert!(!solo_diff.read(cx).capability(cx).editable());
+                assert!(editor.read(cx).read_only(cx));
+                (
+                    solo_diff.clone(),
+                    solo_diff.read(cx).tab_content_text(0, cx).to_string(),
+                    editor.read(cx).buffer().read(cx).snapshot(cx).text(),
+                    workspace.items_of_type::<SoloDiffView>(cx).count(),
+                )
+            })
+        };
+
+        let (_, title, text, tab_count) = open_file(0, &mut cx);
+        assert_eq!(title, "removed.rs (6f6f6f6) (Deleted)");
+        assert!(text.contains("gone"), "{text:?}");
+        assert_eq!(tab_count, 1);
+
+        let (solo_diff, title, text, tab_count) = open_file(1, &mut cx);
+        assert_eq!(title, "kept.rs (2b2b2b2) ↔ kept.rs (6f6f6f6)");
+        assert!(
+            text.contains("two") && !text.contains("worktree"),
+            "{text:?}"
+        );
+        assert_eq!(tab_count, 2);
+        assert_eq!(open_file(1, &mut cx).3, 2);
+
+        solo_diff.update_in(&mut cx, |solo_diff, window, cx| {
+            solo_diff.open_original_file(window, cx)
+        });
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            let editor = workspace
+                .active_item_as::<Editor>(cx)
+                .expect("the original file should be active");
+            assert!(editor.read(cx).text(cx).contains("worktree"));
+        });
+
+        panel.update(&mut cx, |panel, cx| panel.toggle_graph_commit(commit, cx));
+        assert_eq!(labels(&mut cx), ["6f6f6f6", "2b2b2b2"]);
     }
 
     #[gpui::test]

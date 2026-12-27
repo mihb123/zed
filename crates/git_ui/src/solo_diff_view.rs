@@ -1,4 +1,5 @@
 use crate::{
+    commit_view::{build_commit_file, worktree_id_for_repo_path},
     git_panel::{DiffTarget, GitStatusEntry},
     git_panel_settings::GitPanelSettings,
     git_status_icon,
@@ -9,19 +10,19 @@ use anyhow::{Context as _, Result};
 use buffer_diff::{BufferDiffEvent, DiffHunkSecondaryStatus};
 use editor::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
-    EditorSettings, SplittableEditor, ToggleSplitDiff,
+    EditorSettings, HiddenDiffHunkRenderer, SplittableEditor, ToggleSplitDiff,
     actions::{GoToHunk, GoToPreviousHunk},
     file_status_label_color,
 };
 use file_icons::FileIcons;
 use git::{
-    Commit, Restore, StageAndNext, StageFile, ToggleStaged, UnstageAndNext, UnstageFile,
-    repository::RepoPath,
-    status::{FileStatus, StageStatus, StatusCode},
+    Commit, Oid, Restore, StageAndNext, StageFile, ToggleStaged, UnstageAndNext, UnstageFile,
+    repository::{CommitFileStatus, RepoPath},
+    status::{FileStatus, StageStatus, StatusCode, TrackedStatus},
 };
 use gpui::{
-    Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
-    HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
+    Action, AnyElement, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
 };
 use language::{Anchor, Buffer, Capability, HighlightedText, OffsetRangeExt as _, Point};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
@@ -35,8 +36,11 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use ui::{DiffStat, Divider, Tooltip, prelude::*};
-use util::paths::{PathExt as _, PathStyle};
+use ui::{ButtonLike, DiffStat, Divider, Tooltip, prelude::*};
+use util::{
+    ResultExt as _,
+    paths::{PathExt as _, PathStyle},
+};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
@@ -45,11 +49,62 @@ use workspace::{
     searchable::SearchableItemHandle,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommitFileRevision {
+    pub(crate) sha: Oid,
+    pub(crate) parent: Option<Oid>,
+    pub(crate) status: CommitFileStatus,
+}
+
+impl CommitFileRevision {
+    fn tab_title(&self, file_name: &str) -> String {
+        let sha = self.sha.display_short();
+        match (self.status, self.parent) {
+            (CommitFileStatus::Modified, Some(parent)) => {
+                let parent = parent.display_short();
+                format!("{file_name} ({parent}) ↔ {file_name} ({sha})")
+            }
+            (CommitFileStatus::Deleted, _) => format!("{file_name} ({sha}) (Deleted)"),
+            (CommitFileStatus::Added | CommitFileStatus::Modified, _) => {
+                format!("{file_name} ({sha})")
+            }
+        }
+    }
+
+    fn file_status(&self) -> FileStatus {
+        FileStatus::Tracked(TrackedStatus {
+            index_status: match self.status {
+                CommitFileStatus::Added => StatusCode::Added,
+                CommitFileStatus::Modified => StatusCode::Modified,
+                CommitFileStatus::Deleted => StatusCode::Deleted,
+            },
+            worktree_status: StatusCode::Unmodified,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DiffSource {
+    WorkingCopy(DiffTarget),
+    Commit(CommitFileRevision),
+}
+
+pub(crate) fn existing_project_path(
+    repository: &Repository,
+    project: &Project,
+    repo_path: &RepoPath,
+    cx: &App,
+) -> Option<ProjectPath> {
+    repository
+        .repo_path_to_project_path(repo_path, cx)
+        .filter(|project_path| project.entry_for_path(project_path, cx).is_some())
+}
+
 pub struct SoloDiffView {
     repository: Entity<Repository>,
     repository_id: RepositoryId,
     repo_path: RepoPath,
-    target: DiffTarget,
+    source: DiffSource,
     file_buffer: Entity<Buffer>,
     buffer: Entity<Buffer>,
     diff: Entity<buffer_diff::BufferDiff>,
@@ -94,18 +149,18 @@ impl SoloDiffView {
             return Task::ready(Err(anyhow::anyhow!("workspace was dropped")));
         };
 
-        let existing = workspace_entity
-            .read(cx)
-            .items_of_type::<SoloDiffView>(cx)
-            .find(|item| {
-                item.read(cx)
-                    .matches(&repository, &entry.repo_path, target, cx)
-            });
+        let source = DiffSource::WorkingCopy(target);
+        let existing = workspace_entity.update(cx, |workspace, cx| {
+            Self::activate_existing(
+                &repository,
+                &entry.repo_path,
+                &source,
+                workspace,
+                window,
+                cx,
+            )
+        });
         if let Some(existing) = existing {
-            workspace_entity.update(cx, |workspace, cx| {
-                workspace.activate_item(&existing, true, true, window, cx);
-            });
-            existing.focus_handle(cx).focus(window, cx);
             return Task::ready(Ok(existing));
         }
 
@@ -160,7 +215,7 @@ impl SoloDiffView {
                         project,
                         repository,
                         repo_path,
-                        target,
+                        source,
                         file_buffer,
                         buffer,
                         diff,
@@ -176,11 +231,105 @@ impl SoloDiffView {
         })
     }
 
+    pub(crate) fn open_commit_file(
+        revision: CommitFileRevision,
+        repo_path: RepoPath,
+        repository: Entity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        let Some(workspace_entity) = workspace.upgrade() else {
+            return Task::ready(Err(anyhow::anyhow!("workspace was dropped")));
+        };
+
+        let commit_sha = revision.sha.to_string();
+        let source = DiffSource::Commit(revision);
+        let existing = workspace_entity.update(cx, |workspace, cx| {
+            Self::activate_existing(&repository, &repo_path, &source, workspace, window, cx)
+        });
+        if let Some(existing) = existing {
+            return Task::ready(Ok(existing));
+        }
+
+        let project = workspace_entity.read(cx).project().clone();
+        let language_registry = project.read(cx).languages().clone();
+        let commit_diff = repository
+            .read(cx)
+            .load_commit_diff(commit_sha.clone(), false, cx);
+        window.spawn(cx, async move |cx| {
+            let file = commit_diff
+                .await?
+                .files
+                .into_iter()
+                .find(|file| file.path == repo_path)
+                .with_context(|| format!("commit {commit_sha} does not change {repo_path:?}"))?;
+            let worktree_id = cx
+                .update(|_, cx| {
+                    worktree_id_for_repo_path(repository.read(cx), project.read(cx), &repo_path, cx)
+                })?
+                .context("project has no worktrees")?;
+            let (buffer, diff) =
+                build_commit_file(file, &commit_sha, worktree_id, &language_registry, cx).await?;
+            buffer.update(cx, |buffer, cx| {
+                buffer.set_capability(Capability::ReadOnly, cx)
+            });
+
+            workspace_entity.update_in(cx, |workspace, window, cx| {
+                let existing = Self::activate_existing(
+                    &repository,
+                    &repo_path,
+                    &source,
+                    workspace,
+                    window,
+                    cx,
+                );
+                if let Some(existing) = existing {
+                    return existing;
+                }
+
+                let workspace_handle = cx.entity();
+                let view = cx.new(|cx| {
+                    Self::new(
+                        project,
+                        repository,
+                        repo_path,
+                        source,
+                        buffer.clone(),
+                        buffer,
+                        diff,
+                        workspace_handle,
+                        window,
+                        cx,
+                    )
+                });
+                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+                view
+            })
+        })
+    }
+
+    fn activate_existing(
+        repository: &Entity<Repository>,
+        repo_path: &RepoPath,
+        source: &DiffSource,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Option<Entity<Self>> {
+        let existing = workspace
+            .items_of_type::<SoloDiffView>(cx)
+            .find(|item| item.read(cx).matches(repository, repo_path, source, cx))?;
+        workspace.activate_item(&existing, true, true, window, cx);
+        existing.focus_handle(cx).focus(window, cx);
+        Some(existing)
+    }
+
     fn new(
         project: Entity<Project>,
         repository: Entity<Repository>,
         repo_path: RepoPath,
-        target: DiffTarget,
+        source: DiffSource,
         file_buffer: Entity<Buffer>,
         buffer: Entity<Buffer>,
         diff: Entity<buffer_diff::BufferDiff>,
@@ -189,7 +338,10 @@ impl SoloDiffView {
         cx: &mut Context<Self>,
     ) -> Self {
         let repository_id = repository.read(cx).id;
-        let showing_full_file = EditorSettings::get_global(cx).file_diff.show_full_file;
+        let is_commit = matches!(source, DiffSource::Commit(_));
+        let showing_full_file = EditorSettings::get_global(cx).file_diff.show_full_file
+            || (is_commit && Self::hunk_ranges(&buffer, &diff, cx).is_empty());
+        let is_staged = source == DiffSource::WorkingCopy(DiffTarget::Staged);
         let multibuffer = cx
             .new(|cx| Self::build_multibuffer(buffer.clone(), diff.clone(), showing_full_file, cx));
         let editor = cx.new(|cx| {
@@ -201,14 +353,17 @@ impl SoloDiffView {
                 window,
                 cx,
             );
-            let hunk_renderer: Arc<dyn DiffHunkRenderer> = match target {
-                DiffTarget::Uncommitted => Arc::new(DefaultDiffHunkRenderer),
-                DiffTarget::Staged => Arc::new(StagedDiffHunkRenderer),
-                DiffTarget::Unstaged => Arc::new(UnstagedDiffHunkRenderer),
+            let hunk_renderer: Arc<dyn DiffHunkRenderer> = match &source {
+                DiffSource::WorkingCopy(DiffTarget::Uncommitted) => {
+                    Arc::new(DefaultDiffHunkRenderer)
+                }
+                DiffSource::WorkingCopy(DiffTarget::Staged) => Arc::new(StagedDiffHunkRenderer),
+                DiffSource::WorkingCopy(DiffTarget::Unstaged) => Arc::new(UnstagedDiffHunkRenderer),
+                DiffSource::Commit(_) => Arc::new(HiddenDiffHunkRenderer),
             };
             editor.set_diff_hunk_renderer(Some(hunk_renderer), cx);
             editor.rhs_editor().update(cx, |editor, cx| {
-                editor.set_read_only(target == DiffTarget::Staged);
+                editor.set_read_only(is_staged || is_commit);
                 editor.set_should_serialize(false, cx);
                 editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
                 let snapshot = editor.snapshot(window, cx);
@@ -239,7 +394,7 @@ impl SoloDiffView {
                 }
             });
 
-        let diff_subscription = (target == DiffTarget::Staged).then(|| {
+        let diff_subscription = is_staged.then(|| {
             cx.subscribe(&diff, |this, _, event, cx| match event {
                 BufferDiffEvent::DiffChanged(_) => this.refresh_excerpts(cx),
                 BufferDiffEvent::BaseTextChanged => {}
@@ -250,7 +405,7 @@ impl SoloDiffView {
             repository,
             repository_id,
             repo_path,
-            target,
+            source,
             file_buffer,
             buffer,
             diff,
@@ -346,12 +501,12 @@ impl SoloDiffView {
         &self,
         repository: &Entity<Repository>,
         repo_path: &RepoPath,
-        target: DiffTarget,
+        source: &DiffSource,
         cx: &App,
     ) -> bool {
         self.repository_id == repository.read(cx).id
             && &self.repo_path == repo_path
-            && self.target == target
+            && &self.source == source
     }
 
     fn file_name(&self, cx: &App) -> String {
@@ -374,16 +529,44 @@ impl SoloDiffView {
             })
     }
 
-    fn title_suffix(&self, cx: &App) -> Option<&'static str> {
-        let status = self
-            .repository
-            .read(cx)
-            .status_for_path(&self.repo_path)
-            .map(|entry| entry.status);
-        tab_suffix(self.target, status)
+    fn file_status(&self, cx: &App) -> Option<FileStatus> {
+        match &self.source {
+            DiffSource::Commit(revision) => Some(revision.file_status()),
+            DiffSource::WorkingCopy(_) => self
+                .repository
+                .read(cx)
+                .status_for_path(&self.repo_path)
+                .map(|entry| entry.status),
+        }
     }
 
-    fn button_states(&self, cx: &App) -> SoloDiffButtonStates {
+    fn is_read_only(&self) -> bool {
+        match self.source {
+            DiffSource::WorkingCopy(DiffTarget::Staged) | DiffSource::Commit(_) => true,
+            DiffSource::WorkingCopy(DiffTarget::Uncommitted | DiffTarget::Unstaged) => false,
+        }
+    }
+
+    fn original_project_path(&self, cx: &App) -> Option<ProjectPath> {
+        let workspace = self.workspace.upgrade()?;
+        let project = workspace.read(cx).project().read(cx);
+        existing_project_path(self.repository.read(cx), project, &self.repo_path, cx)
+    }
+
+    pub(crate) fn open_original_file(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_path) = self.original_project_path(cx) else {
+            return;
+        };
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .open_path(project_path, None, true, window, cx)
+                    .detach_and_notify_err(self.workspace.clone(), window, cx);
+            })
+            .log_err();
+    }
+
+    fn button_states(&self, target: DiffTarget, cx: &App) -> SoloDiffButtonStates {
         let editor = self.editor.read(cx).rhs_editor().read(cx);
         let multibuffer = editor.buffer().read(cx);
         let snapshot = multibuffer.snapshot(cx);
@@ -412,7 +595,7 @@ impl SoloDiffView {
         let mut stage = false;
         let mut unstage = false;
         for hunk in editor.diff_hunks_in_ranges(&ranges, &snapshot) {
-            match self.target {
+            match target {
                 DiffTarget::Uncommitted => {}
                 DiffTarget::Staged => {
                     unstage = true;
@@ -449,7 +632,7 @@ impl SoloDiffView {
         SoloDiffButtonStates {
             stage,
             unstage,
-            restore: (stage || unstage) && self.target != DiffTarget::Staged,
+            restore: (stage || unstage) && target != DiffTarget::Staged,
             prev_next,
             selection,
             stage_file: stage_status.has_unstaged(),
@@ -513,9 +696,12 @@ impl Item for SoloDiffView {
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
         let file_name = self.file_name(cx);
-        match self.title_suffix(cx) {
-            Some(suffix) => format!("{file_name} {suffix}").into(),
-            None => file_name.into(),
+        match &self.source {
+            DiffSource::Commit(revision) => revision.tab_title(&file_name).into(),
+            DiffSource::WorkingCopy(target) => match tab_suffix(*target, self.file_status(cx)) {
+                Some(suffix) => format!("{file_name} {suffix}").into(),
+                None => file_name.into(),
+            },
         }
     }
 
@@ -524,9 +710,10 @@ impl Item for SoloDiffView {
     }
 
     fn capability(&self, _: &App) -> Capability {
-        match self.target {
-            DiffTarget::Staged => Capability::ReadOnly,
-            DiffTarget::Uncommitted | DiffTarget::Unstaged => Capability::ReadWrite,
+        if self.is_read_only() {
+            Capability::ReadOnly
+        } else {
+            Capability::ReadWrite
         }
     }
 
@@ -542,9 +729,14 @@ impl Item for SoloDiffView {
                     .display(PathStyle::local())
                     .into_owned()
             });
-        Some(match self.title_suffix(cx) {
-            Some(suffix) => format!("{path} {suffix}").into(),
-            None => path.into(),
+        Some(match &self.source {
+            DiffSource::Commit(revision) => {
+                format!("{path} ({})", revision.sha.display_short()).into()
+            }
+            DiffSource::WorkingCopy(target) => match tab_suffix(*target, self.file_status(cx)) {
+                Some(suffix) => format!("{path} {suffix}").into(),
+                None => path.into(),
+            },
         })
     }
 
@@ -633,11 +825,7 @@ impl Item for SoloDiffView {
         // than an icon, tint the whole path like multibuffer headers do.
         let mut highlights = Vec::new();
         if GitPanelSettings::get_global(cx).status_style == StatusStyle::LabelColor
-            && let Some(status) = self
-                .repository
-                .read(cx)
-                .status_for_path(&self.repo_path)
-                .map(|entry| entry.status)
+            && let Some(status) = self.file_status(cx)
         {
             highlights.push((
                 0..text.len(),
@@ -669,7 +857,7 @@ impl Item for SoloDiffView {
     }
 
     fn can_save(&self, cx: &App) -> bool {
-        self.target != DiffTarget::Staged && self.editor.read(cx).rhs_editor().read(cx).can_save(cx)
+        !self.is_read_only() && self.editor.read(cx).rhs_editor().read(cx).can_save(cx)
     }
 
     fn save(
@@ -746,11 +934,7 @@ impl Render for SoloDiffStyleToolbar {
             (
                 solo_diff.editor.clone(),
                 solo_diff.showing_full_file,
-                solo_diff
-                    .repository
-                    .read(cx)
-                    .status_for_path(&solo_diff.repo_path)
-                    .map(|entry| entry.status),
+                solo_diff.file_status(cx),
             )
         };
 
@@ -815,6 +999,96 @@ impl SoloDiffGitToolbar {
                 solo_diff.change_file_stage(false, window, cx);
             });
         }
+    }
+}
+
+impl SoloDiffGitToolbar {
+    fn render_hunk_navigation(
+        &self,
+        has_hunks: bool,
+        focus_handle: &FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        h_group_sm()
+            .child(
+                IconButton::new("up", IconName::ArrowUp)
+                    .icon_size(IconSize::Small)
+                    .disabled(!has_hunks)
+                    .tooltip(Tooltip::for_action_title_in(
+                        "Go to Previous Hunk",
+                        &GoToPreviousHunk,
+                        focus_handle,
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dispatch_action(&GoToPreviousHunk, window, cx)
+                    })),
+            )
+            .child(
+                IconButton::new("down", IconName::ArrowDown)
+                    .icon_size(IconSize::Small)
+                    .disabled(!has_hunks)
+                    .tooltip(Tooltip::for_action_title_in(
+                        "Go to Next Hunk",
+                        &GoToHunk,
+                        focus_handle,
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dispatch_action(&GoToHunk, window, cx)
+                    })),
+            )
+    }
+
+    fn render_commit_controls(
+        &self,
+        solo_diff: &Entity<SoloDiffView>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus_handle = solo_diff.focus_handle(cx);
+        let (has_original, has_hunks, (added, removed)) = {
+            let solo_diff = solo_diff.read(cx);
+            let editor = solo_diff.editor.read(cx).rhs_editor().read(cx);
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            (
+                solo_diff.original_project_path(cx).is_some(),
+                snapshot.diff_hunks().next().is_some(),
+                snapshot.total_changed_lines(),
+            )
+        };
+        let (icon_color, tooltip) = if has_original {
+            (Color::Default, "Open File")
+        } else {
+            (Color::Disabled, "File No Longer Exists in the Project")
+        };
+
+        h_flex()
+            .my_neg_1()
+            .py_1()
+            .gap_1p5()
+            .child(DiffStat::new(
+                "solo-diff-stat",
+                added as usize,
+                removed as usize,
+            ))
+            .child(Divider::vertical().ml_1())
+            .child(
+                ButtonLike::new("open-original-file")
+                    .disabled(!has_original)
+                    .tooltip(Tooltip::text(tooltip))
+                    .child(
+                        Icon::from_path("icons/codicons/go-to-file.svg")
+                            .size(IconSize::Small)
+                            .color(icon_color),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(solo_diff) = this.solo_diff() {
+                            solo_diff.update(cx, |solo_diff, cx| {
+                                solo_diff.open_original_file(window, cx);
+                            });
+                        }
+                    })),
+            )
+            .child(self.render_hunk_navigation(has_hunks, &focus_handle, cx))
+            .into_any_element()
     }
 }
 
@@ -892,6 +1166,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_commit_tab_title_names_both_revisions() {
+        let sha = Oid::from_bytes(&[0x6f; 20]).expect("valid object id");
+        let parent = Oid::from_bytes(&[0x2b; 20]).expect("valid object id");
+        for (status, parent, expected) in [
+            (
+                CommitFileStatus::Modified,
+                Some(parent),
+                "a.jsx (2b2b2b2) ↔ a.jsx (6f6f6f6)",
+            ),
+            (CommitFileStatus::Added, Some(parent), "a.jsx (6f6f6f6)"),
+            (CommitFileStatus::Added, None, "a.jsx (6f6f6f6)"),
+            (
+                CommitFileStatus::Deleted,
+                Some(parent),
+                "a.jsx (6f6f6f6) (Deleted)",
+            ),
+        ] {
+            let revision = CommitFileRevision {
+                sha,
+                parent,
+                status,
+            };
+            assert_eq!(revision.tab_title("a.jsx"), expected);
+        }
+    }
+
     #[gpui::test]
     fn test_changes_only_multibuffer_has_one_buffer_and_expand_controls(cx: &mut TestAppContext) {
         let base_text = (0..20)
@@ -933,9 +1234,13 @@ impl Render for SoloDiffGitToolbar {
             return gpui::Empty.into_any_element();
         };
 
+        let DiffSource::WorkingCopy(target) = solo_diff.read(cx).source else {
+            return self.render_commit_controls(&solo_diff, cx);
+        };
+
         let focus_handle = solo_diff.focus_handle(cx);
         let solo_diff = solo_diff.read(cx);
-        let button_states = solo_diff.button_states(cx);
+        let button_states = solo_diff.button_states(target, cx);
         let status_entry = solo_diff
             .repository
             .read(cx)
@@ -952,35 +1257,7 @@ impl Render for SoloDiffGitToolbar {
                 DiffStat::new("solo-diff-stat", stat.added as usize, stat.deleted as usize)
             }))
             .child(Divider::vertical().ml_1())
-            .child(
-                h_group_sm()
-                    .child(
-                        IconButton::new("up", IconName::ArrowUp)
-                            .icon_size(IconSize::Small)
-                            .disabled(!button_states.prev_next)
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Go to Previous Hunk",
-                                &GoToPreviousHunk,
-                                &focus_handle,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(&GoToPreviousHunk, window, cx)
-                            })),
-                    )
-                    .child(
-                        IconButton::new("down", IconName::ArrowDown)
-                            .icon_size(IconSize::Small)
-                            .disabled(!button_states.prev_next)
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Go to Next Hunk",
-                                &GoToHunk,
-                                &focus_handle,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(&GoToHunk, window, cx)
-                            })),
-                    ),
-            )
+            .child(self.render_hunk_navigation(button_states.prev_next, &focus_handle, cx))
             .child(Divider::vertical())
             .child(
                 h_group_sm()

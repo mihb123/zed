@@ -26,7 +26,7 @@ use markdown::{Markdown, MarkdownElement};
 use multi_buffer::PathKey;
 use project::{
     Project, ProjectPath, WorktreeId,
-    git_store::{CommitDiff, Repository, UnshallowState},
+    git_store::{CommitDiff, CommitFile, Repository, UnshallowState},
 };
 use settings::{DiffViewStyle, Settings};
 use std::{
@@ -348,17 +348,7 @@ impl CommitView {
             for file in commit_diff.files {
                 let is_created = file.old_text.is_none();
                 let is_deleted = file.new_text.is_none();
-                let raw_new_text = file.new_text.unwrap_or_default();
-                let raw_old_text = file.old_text;
-
                 let is_binary = file.is_binary;
-
-                let new_text = if is_binary {
-                    "(binary file not shown)".to_string()
-                } else {
-                    raw_new_text
-                };
-                let old_text = if is_binary { None } else { raw_old_text };
                 let worktree_id = repository_clone
                     .read_with(cx, |repository, cx| {
                         worktree_id_for_repo_path(
@@ -369,25 +359,9 @@ impl CommitView {
                         )
                     })
                     .context("project has no worktrees")?;
-                let short_sha = commit_sha
-                    .get(0..git::SHORT_SHA_LENGTH)
-                    .unwrap_or(&commit_sha);
-                let file_name = file
-                    .path
-                    .file_name()
-                    .map(|name| name.to_string())
-                    .unwrap_or_else(|| file.path.display(PathStyle::local()).to_string());
-                let display_name = format!("{short_sha} - {file_name}");
-
-                let file = Arc::new(GitBlob {
-                    path: file.path.clone(),
-                    is_deleted,
-                    is_binary,
-                    worktree_id,
-                    display_name,
-                }) as Arc<dyn language::File>;
-
-                let buffer = build_buffer(new_text, file, &language_registry, cx).await?;
+                let (buffer, buffer_diff) =
+                    build_commit_file(file, &commit_sha, worktree_id, &language_registry, cx)
+                        .await?;
                 let buffer_id = cx.update(|_, cx| buffer.read(cx).remote_id())?;
 
                 let status_code = if is_created {
@@ -408,22 +382,6 @@ impl CommitView {
                 if is_binary {
                     binary_buffer_ids.insert(buffer_id);
                 }
-
-                let buffer_diff = if is_binary {
-                    cx.update(|_, cx| {
-                        let snapshot = buffer.read(cx).snapshot();
-                        cx.new(|cx| {
-                            BufferDiff::new_unchanged(
-                                &snapshot,
-                                snapshot.language().cloned(),
-                                Some(language_registry.clone()),
-                                cx,
-                            )
-                        })
-                    })?
-                } else {
-                    build_buffer_diff(old_text, &buffer, &language_registry, cx).await?
-                };
 
                 let (excerpt_ranges, path) = cx.update(|_, cx| {
                     let snapshot = buffer.read(cx).snapshot();
@@ -1144,6 +1102,58 @@ pub(crate) async fn build_buffer(
         buffer
     });
     Ok(buffer)
+}
+
+pub(crate) async fn build_commit_file(
+    file: CommitFile,
+    commit_sha: &str,
+    worktree_id: WorktreeId,
+    language_registry: &Arc<LanguageRegistry>,
+    cx: &mut AsyncWindowContext,
+) -> Result<(Entity<Buffer>, Entity<BufferDiff>)> {
+    let short_sha = commit_sha
+        .get(0..git::SHORT_SHA_LENGTH)
+        .unwrap_or(commit_sha);
+    let file_name = file
+        .path
+        .file_name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| file.path.display(PathStyle::local()).to_string());
+    let is_binary = file.is_binary;
+    let blob = Arc::new(GitBlob {
+        is_deleted: file.new_text.is_none(),
+        is_binary,
+        worktree_id,
+        display_name: format!("{short_sha} - {file_name}"),
+        path: file.path,
+    }) as Arc<dyn language::File>;
+
+    if !is_binary {
+        let new_text = file.new_text.unwrap_or_default();
+        let buffer = build_buffer(new_text, blob, language_registry, cx).await?;
+        let buffer_diff = build_buffer_diff(file.old_text, &buffer, language_registry, cx).await?;
+        return Ok((buffer, buffer_diff));
+    }
+
+    let buffer = build_buffer(
+        "(binary file not shown)".to_string(),
+        blob,
+        language_registry,
+        cx,
+    )
+    .await?;
+    let buffer_diff = cx.update(|_, cx| {
+        let snapshot = buffer.read(cx).snapshot();
+        cx.new(|cx| {
+            BufferDiff::new_unchanged(
+                &snapshot,
+                snapshot.language().cloned(),
+                Some(language_registry.clone()),
+                cx,
+            )
+        })
+    })?;
+    Ok((buffer, buffer_diff))
 }
 
 async fn build_buffer_diff(
