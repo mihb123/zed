@@ -12417,8 +12417,8 @@ mod tests {
             labels(&mut cx),
             [
                 "6f6f6f6",
-                "Deleted removed.rs",
-                "Modified src/kept.rs",
+                "Deleted removed.rs +0 -1",
+                "Modified src/kept.rs +1 -0",
                 "2b2b2b2"
             ]
         );

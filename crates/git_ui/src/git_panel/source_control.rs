@@ -3,16 +3,21 @@ use super::graph_model::{
     reachable_from_refs,
 };
 use super::*;
+use crate::git_graph::file_diff_stat;
 use crate::solo_diff_view::{CommitFileRevision, existing_project_path};
 use editor::items::TabDecoration;
 use git::repository::CommitFileStatus;
 use git::status::{DiffTreeType, StatusCode, TreeDiffStatus};
 use gpui::{
-    Bounds, DragMoveEvent, EntityId, FontWeight, Global, Hsla, PathBuilder, canvas, fill, img,
-    point, rgb, size, svg,
+    AnyView, Bounds, DragMoveEvent, EntityId, FontWeight, Global, Hsla, PathBuilder, canvas, fill,
+    img, point, rgb, size, svg,
 };
 use settings::GitPanelLayout;
 use util::paths::natural_sort;
+
+mod commit_hover_card;
+
+use commit_hover_card::CommitHoverCard;
 
 const FONT_FAMILY: &str = "Source Control Sans";
 const FONT_SIZE: Pixels = px(13.);
@@ -266,6 +271,25 @@ struct CommitRow {
     tag_names: Vec<SharedString>,
 }
 
+impl CommitRow {
+    fn all_badges(&self) -> Vec<RefBadge> {
+        let mut badges = self.badges.clone();
+        for tag_name in &self.tag_names {
+            let is_listed = badges
+                .iter()
+                .any(|badge| badge.kind == RefKind::Tag && badge.name == *tag_name);
+            if !is_listed {
+                badges.push(RefBadge {
+                    name: tag_name.clone(),
+                    kind: RefKind::Tag,
+                    color: None,
+                });
+            }
+        }
+        badges
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GraphKey {
     repository_id: RepositoryId,
@@ -428,11 +452,12 @@ fn ref_badges(commit: &InitialGraphCommitData, input: &GraphInput) -> Vec<RefBad
 struct ChangedFile {
     repo_path: RepoPath,
     status: CommitFileStatus,
+    stat: Option<DiffStat>,
 }
 
 enum CommitFiles {
     Loading { _task: Task<()> },
-    Loaded(Vec<ChangedFile>),
+    Loaded(Rc<[ChangedFile]>),
     Unavailable(SharedString),
 }
 
@@ -447,6 +472,42 @@ enum GraphItem {
 enum GraphSelection {
     Row(NodeId<Oid>),
     File(Oid, RepoPath),
+}
+
+fn load_commit_files(repository: &Entity<Repository>, sha: Oid, cx: &App) -> Task<CommitFiles> {
+    let commit_diff = repository
+        .read(cx)
+        .load_commit_diff(sha.to_string(), false, cx);
+    cx.spawn(async move |cx| {
+        let commit_diff = match commit_diff.await {
+            Ok(commit_diff) => commit_diff,
+            Err(error) => {
+                log::error!("failed to load the files changed in {sha}: {error:#}");
+                return CommitFiles::Unavailable(format!("Failed to load files: {error}").into());
+            }
+        };
+        if commit_diff.is_shallow_boundary {
+            return CommitFiles::Unavailable(
+                "Parent commit is missing from this shallow clone".into(),
+            );
+        }
+        let files = cx
+            .background_spawn(async move {
+                let mut files: Vec<_> = commit_diff
+                    .files
+                    .into_iter()
+                    .map(|file| ChangedFile {
+                        status: file.status(),
+                        stat: (!file.is_binary).then(|| file_diff_stat(&file)),
+                        repo_path: file.path,
+                    })
+                    .collect();
+                files.sort_by(|left, right| compare_paths(&left.repo_path, &right.repo_path));
+                files
+            })
+            .await;
+        CommitFiles::Loaded(files.into())
+    })
 }
 
 fn graph_items(rows: &[CommitRow], expanded_commits: &HashMap<Oid, CommitFiles>) -> Vec<GraphItem> {
@@ -701,6 +762,27 @@ fn file_label(
                     )
                 }),
         )
+}
+
+fn changed_line_counts(stat: DiffStat, palette: Palette) -> impl IntoElement {
+    h_flex()
+        .flex_none()
+        .gap(px(4.))
+        .text_size(px(11.))
+        .when(stat.added > 0, |this| {
+            this.child(
+                div()
+                    .text_color(palette.added)
+                    .child(format!("+{}", stat.added)),
+            )
+        })
+        .when(stat.deleted > 0, |this| {
+            this.child(
+                div()
+                    .text_color(palette.deleted)
+                    .child(format!("-{}", stat.deleted)),
+            )
+        })
 }
 
 fn status_text(label: String, color: Hsla) -> impl IntoElement {
@@ -1552,7 +1634,14 @@ impl GitPanel {
                     let (_, file) = state
                         .commit_file(row, file)
                         .expect("file item should resolve to a changed file");
-                    format!("{:?} {}", file.status, file.repo_path.as_unix_str())
+                    let stat = file.stat.unwrap_or_default();
+                    format!(
+                        "{:?} {} +{} -{}",
+                        file.status,
+                        file.repo_path.as_unix_str(),
+                        stat.added,
+                        stat.deleted
+                    )
                 }
                 GraphItem::Notice { .. } => "notice".to_string(),
             })
@@ -1569,33 +1658,9 @@ impl GitPanel {
             let Some(repository) = self.active_repository.as_ref() else {
                 return;
             };
-            let commit_diff = repository
-                .read(cx)
-                .load_commit_diff(sha.to_string(), false, cx);
+            let changed_files = load_commit_files(repository, sha, cx);
             let task = cx.spawn(async move |this, cx| {
-                let files = match commit_diff.await {
-                    Ok(commit_diff) if commit_diff.is_shallow_boundary => CommitFiles::Unavailable(
-                        "Parent commit is missing from this shallow clone".into(),
-                    ),
-                    Ok(commit_diff) => {
-                        let mut files: Vec<_> = commit_diff
-                            .files
-                            .into_iter()
-                            .map(|file| ChangedFile {
-                                status: file.status(),
-                                repo_path: file.path,
-                            })
-                            .collect();
-                        files.sort_by(|left, right| {
-                            compare_paths(&left.repo_path, &right.repo_path)
-                        });
-                        CommitFiles::Loaded(files)
-                    }
-                    Err(error) => {
-                        log::error!("failed to load the files changed in {sha}: {error:#}");
-                        CommitFiles::Unavailable(format!("Failed to load files: {error}").into())
-                    }
-                };
+                let files = changed_files.await;
                 this.update(cx, |this, cx| {
                     this.source_control.expanded_commits.insert(sha, files);
                     this.source_control.rebuild_graph_items();
@@ -1623,7 +1688,9 @@ impl GitPanel {
         let Some((sha, changed_file)) = self.source_control.commit_file(row, file) else {
             return;
         };
-        let ChangedFile { repo_path, status } = changed_file.clone();
+        let ChangedFile {
+            repo_path, status, ..
+        } = changed_file.clone();
         let parent = self.source_control.rows.get(row).and_then(|row| {
             row.graph.parents.first().and_then(|parent| match parent {
                 NodeId::Commit(parent) => Some(*parent),
@@ -2613,6 +2680,40 @@ impl GitPanel {
         )
     }
 
+    fn commit_hover_card(
+        &self,
+        commit: Arc<CommitData>,
+        row_index: usize,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static + use<> {
+        let repository = self.active_repository.clone();
+        let workspace = self.workspace.clone();
+        let scroll_handle = self.source_control.graph_scroll_handle.clone();
+        let badges = self
+            .source_control
+            .rows
+            .get(row_index)
+            .map(CommitRow::all_badges)
+            .unwrap_or_default();
+        move |window, cx| {
+            let Some(repository) = repository.clone() else {
+                return Tooltip::simple(commit.subject.clone(), cx);
+            };
+            let panel_bounds = scroll_handle.0.borrow().base_handle.bounds();
+            cx.new(|cx| {
+                CommitHoverCard::new(
+                    commit.clone(),
+                    badges.clone(),
+                    repository,
+                    workspace.clone(),
+                    panel_bounds,
+                    window,
+                    cx,
+                )
+            })
+            .into()
+        }
+    }
+
     fn render_graph_notice(&self, row: usize, palette: Palette) -> Option<AnyElement> {
         let NodeId::Commit(sha) = self.source_control.rows.get(row)?.graph.id else {
             return None;
@@ -2649,8 +2750,14 @@ impl GitPanel {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (sha, ChangedFile { repo_path, status }) =
-            self.source_control.commit_file(row, file)?;
+        let (
+            sha,
+            ChangedFile {
+                repo_path,
+                status,
+                stat,
+            },
+        ) = self.source_control.commit_file(row, file)?;
         let is_selected = matches!(
             &self.source_control.graph_selection,
             Some(GraphSelection::File(selected_sha, selected_path))
@@ -2703,6 +2810,7 @@ impl GitPanel {
                                 )),
                             )
                         })
+                        .children(stat.map(|stat| changed_line_counts(stat, palette)))
                         .child(status_text(letter.to_string(), color)),
                 )
                 .when(self.context_menu.is_none(), |this| {
@@ -2736,6 +2844,7 @@ impl GitPanel {
             _ => None,
         };
 
+        let mut commit = None;
         let (subject, description, tooltip) = match row.graph.id {
             NodeId::Incoming => (
                 "Incoming Changes".into(),
@@ -2743,7 +2852,7 @@ impl GitPanel {
                     .graph_key
                     .as_ref()
                     .and_then(|key| key.upstream_name.clone()),
-                "Commits on the remote that are not in the current branch".into(),
+                Some("Commits on the remote that are not in the current branch"),
             ),
             NodeId::Outgoing => (
                 "Outgoing Changes".into(),
@@ -2751,7 +2860,7 @@ impl GitPanel {
                     .graph_key
                     .as_ref()
                     .and_then(|key| key.branch_name.clone()),
-                "Commits that have not been pushed yet".into(),
+                Some("Commits that have not been pushed yet"),
             ),
             NodeId::Commit(sha) => {
                 let data = self
@@ -2765,37 +2874,11 @@ impl GitPanel {
                     });
                 match data {
                     Some(data) => {
-                        let date = OffsetDateTime::from_unix_timestamp(data.commit_timestamp)
-                            .ok()
-                            .map(|date| {
-                                time_format::format_localized_timestamp(
-                                    date,
-                                    OffsetDateTime::now_utc(),
-                                    time::UtcOffset::current_local_offset()
-                                        .unwrap_or(time::UtcOffset::UTC),
-                                    time_format::TimestampFormat::Relative,
-                                )
-                            })
-                            .unwrap_or_default();
-                        let refs = row
-                            .badges
-                            .iter()
-                            .map(|badge| badge.name.as_ref())
-                            .chain(row.tag_names.iter().map(|name| name.as_ref()))
-                            .join(", ");
-                        let mut tooltip = format!(
-                            "{} · {date}\n{}\n{}",
-                            data.author_name,
-                            data.subject,
-                            sha.display_short()
-                        );
-                        if !refs.is_empty() {
-                            tooltip.push_str(" · ");
-                            tooltip.push_str(&refs);
-                        }
-                        (data.subject.clone(), None, SharedString::from(tooltip))
+                        let subject = data.subject.clone();
+                        commit = Some(data);
+                        (subject, None, None)
                     }
-                    None => (SharedString::from("Loading…"), None, "".into()),
+                    None => ("Loading…".into(), None, None),
                 }
             }
         };
@@ -2867,9 +2950,16 @@ impl GitPanel {
                         )),
                     )
                 })
-                .when(!tooltip.is_empty() && self.context_menu.is_none(), |this| {
-                    this.tooltip(Tooltip::text(tooltip))
-                })
+                .when_some(
+                    tooltip.filter(|_| self.context_menu.is_none()),
+                    |this, tooltip| this.tooltip(Tooltip::text(tooltip)),
+                )
+                .when_some(
+                    commit.filter(|_| self.context_menu.is_none()),
+                    |this, commit| {
+                        this.hoverable_tooltip(self.commit_hover_card(commit, row_index))
+                    },
+                )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_handle.focus(window, cx);
                     this.toggle_graph_commit(id, cx);
@@ -2887,37 +2977,40 @@ impl GitPanel {
 }
 
 fn render_ref_badges(badges: Vec<RefBadge>, palette: Palette) -> impl IntoElement {
+    h_flex().flex_none().ml(px(4.)).gap(px(4.)).children(
+        badges
+            .into_iter()
+            .enumerate()
+            .map(|(index, badge)| render_ref_badge(badge, index == 0, palette)),
+    )
+}
+
+fn render_ref_badge(badge: RefBadge, show_name: bool, palette: Palette) -> impl IntoElement {
+    let (background, foreground) = match badge.color {
+        Some(color) => (palette.lane(color), palette.background),
+        None => (palette.badge, palette.badge_text),
+    };
     h_flex()
-        .flex_none()
-        .ml(px(4.))
-        .gap(px(4.))
-        .children(badges.into_iter().enumerate().map(|(index, badge)| {
-            let (background, foreground) = match badge.color {
-                Some(color) => (palette.lane(color), palette.background),
-                None => (palette.badge, palette.badge_text),
-            };
-            h_flex()
-                .h(px(18.))
-                .rounded(px(9.))
-                .bg(background)
-                .text_color(foreground)
-                .child(
-                    div()
-                        .p(px(1.))
-                        .child(codicon(badge.kind.icon(), px(16.), foreground)),
-                )
-                .when(index == 0, |this| {
-                    this.child(
-                        div()
-                            .max_w(px(104.))
-                            .pr(px(4.))
-                            .truncate()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .child(badge.name),
-                    )
-                })
-        }))
+        .h(px(18.))
+        .rounded(px(9.))
+        .bg(background)
+        .text_color(foreground)
+        .child(
+            div()
+                .p(px(1.))
+                .child(codicon(badge.kind.icon(), px(16.), foreground)),
+        )
+        .when(show_name, |this| {
+            this.child(
+                div()
+                    .max_w(px(104.))
+                    .pr(px(4.))
+                    .truncate()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .child(badge.name),
+            )
+        })
 }
 
 #[cfg(test)]
@@ -3009,20 +3102,24 @@ mod tests {
         let changed_file = |path| ChangedFile {
             repo_path: RepoPath::new(path).expect("test path should be valid"),
             status: CommitFileStatus::Modified,
+            stat: None,
         };
         let expanded_commits = HashMap::from_iter([
             (
                 oid(8),
-                CommitFiles::Loaded(vec![changed_file("a.rs"), changed_file("b.rs")]),
+                CommitFiles::Loaded(Rc::from([changed_file("a.rs"), changed_file("b.rs")])),
             ),
-            (oid(7), CommitFiles::Loaded(Vec::new())),
+            (oid(7), CommitFiles::Loaded(Rc::from([]))),
             (
                 oid(6),
                 CommitFiles::Loading {
                     _task: Task::ready(()),
                 },
             ),
-            (oid(200), CommitFiles::Loaded(vec![changed_file("c.rs")])),
+            (
+                oid(200),
+                CommitFiles::Loaded(Rc::from([changed_file("c.rs")])),
+            ),
         ]);
 
         assert_eq!(

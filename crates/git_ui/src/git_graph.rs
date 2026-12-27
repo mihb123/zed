@@ -1366,19 +1366,22 @@ fn draw_commit_circle(
     );
 }
 
+pub(crate) fn file_diff_stat(file: &CommitFile) -> git::status::DiffStat {
+    let old_text = file.old_text.as_deref().unwrap_or("");
+    let new_text = file.new_text.as_deref().unwrap_or("");
+    line_diff(old_text, new_text).into_iter().fold(
+        git::status::DiffStat::default(),
+        |stat, (old_range, new_range)| git::status::DiffStat {
+            added: stat.added + (new_range.end - new_range.start),
+            deleted: stat.deleted + (old_range.end - old_range.start),
+        },
+    )
+}
+
 fn compute_diff_stats(diff: &CommitDiff) -> (usize, usize) {
     diff.files.iter().fold((0, 0), |(added, removed), file| {
-        let old_text = file.old_text.as_deref().unwrap_or("");
-        let new_text = file.new_text.as_deref().unwrap_or("");
-        let hunks = line_diff(old_text, new_text);
-        hunks
-            .iter()
-            .fold((added, removed), |(a, r), (old_range, new_range)| {
-                (
-                    a + (new_range.end - new_range.start) as usize,
-                    r + (old_range.end - old_range.start) as usize,
-                )
-            })
+        let stat = file_diff_stat(file);
+        (added + stat.added as usize, removed + stat.deleted as usize)
     })
 }
 
